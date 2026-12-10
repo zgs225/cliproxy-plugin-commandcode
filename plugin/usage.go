@@ -2,7 +2,6 @@ package plugin
 
 import (
 	"context"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -517,15 +516,6 @@ func getFloatFromMap(m map[string]any, keys ...string) float64 {
 		}
 	}
 	return 0
-}
-
-// DecodeBase64OrRaw tries to decode base64, returning raw if not base64.
-func DecodeBase64OrRaw(in []byte) []byte {
-	decoded, err := base64.StdEncoding.DecodeString(string(in))
-	if err == nil && len(decoded) > 0 {
-		return decoded
-	}
-	return in
 }
 
 // ---------------------------------------------------------------------------

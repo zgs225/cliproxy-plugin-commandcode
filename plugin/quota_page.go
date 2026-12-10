@@ -1,8 +1,6 @@
 package plugin
 
-import (
-	"encoding/base64"
-)
+import ()
 
 // QuotaPageHTML contains the full standalone HTML/CSS/JS single-file QuotaCard UI.
 //
@@ -1593,9 +1591,4 @@ const QuotaPageHTML = `<!DOCTYPE html>
 // GetQuotaPageHTML returns the raw HTML bytes.
 func GetQuotaPageHTML() []byte {
 	return []byte(QuotaPageHTML)
-}
-
-// GetQuotaPageBase64 returns the base64-encoded Quota page HTML.
-func GetQuotaPageBase64() string {
-	return base64.StdEncoding.EncodeToString([]byte(QuotaPageHTML))
 }

@@ -6,183 +6,241 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"regexp"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
 
-func TestRegisterManagement(t *testing.T) {
-	resp, err := RegisterManagement()
-	if err != nil {
-		t.Fatalf("RegisterManagement error: %v", err)
+// ---------------------------------------------------------------------------
+// Test fixtures: one fake upstream that answers all three providers.
+// ---------------------------------------------------------------------------
+
+// fakeCall records one request that reached the fake upstream.
+type fakeCall struct {
+	provider string
+	path     string
+	auth     string
+	cookie   string
+}
+
+// fakeProviders serves Command Code (/alpha/*, /internal/*), OpenCode Go
+// (/usage) and DeepSeek (/user/balance) from a single httptest server, so one
+// test can place good and bad credentials side by side.
+//
+// Credential behaviour is keyed off the credential text:
+//   - contains "bad"  -> 401 whose body echoes the credential plus a marker
+//     (proves the response never reflects the upstream body);
+//   - contains "boom" -> 500;
+//   - otherwise       -> a valid, now-relative payload.
+type fakeProviders struct {
+	t *testing.T
+
+	server *httptest.Server
+
+	mu    sync.Mutex
+	calls []fakeCall
+
+	creditsBody  string
+	summaryBody  string
+	openCodeBody string
+	deepSeekBody string
+}
+
+func newFakeProviders(t *testing.T) *fakeProviders {
+	t.Helper()
+	now := time.Now().UTC()
+	f := &fakeProviders{
+		t: t,
+		// resetAt stamps are relative to now so no test ever depends on a
+		// hardcoded calendar date.
+		creditsBody: fmt.Sprintf(
+			`{"credits":{"monthlyCredits":100.0,"opensourceMonthlyCredits":0.0},`+
+				`"windowLimits":{"limited":true,`+
+				`"fiveHour":{"used":10,"cap":100,"exceeded":false,"resetAt":%d},`+
+				`"weekly":{"used":20,"cap":200,"exceeded":false,"resetAt":%d}}}`,
+			now.Add(2*time.Hour).Unix(), now.Add(48*time.Hour).Unix()),
+		summaryBody: `{"totalCount":3,"totalCost":12.5,"totalCredits":87.5,"totalMonthlyCredits":12.5,"totalPurchasedCredits":0,"periodBasis":"monthly"}`,
+		openCodeBody: fmt.Sprintf(
+			`{"usage":{"rolling":{"status":"ok","percent":10,"resetsAt":%q},`+
+				`"weekly":{"status":"ok","percent":20,"resetsAt":%q},`+
+				`"monthly":{"status":"ok","percent":30,"resetsAt":%q}}}`,
+			now.Add(2*time.Hour).Format(time.RFC3339),
+			now.Add(48*time.Hour).Format(time.RFC3339),
+			now.Add(240*time.Hour).Format(time.RFC3339)),
+		deepSeekBody: `{"is_available":true,"balance_infos":[{"currency":"CNY","total_balance":"53.57","granted_balance":"10.00","topped_up_balance":"43.57"}]}`,
+	}
+	f.server = httptest.NewServer(http.HandlerFunc(f.serve))
+	t.Cleanup(f.server.Close)
+	return f
+}
+
+func (f *fakeProviders) serve(w http.ResponseWriter, r *http.Request) {
+	path := r.URL.Path
+	provider := ""
+	switch path {
+	case "/alpha/billing/credits", "/alpha/usage/summary",
+		"/internal/billing/credits", "/internal/usage/summary":
+		provider = ProviderCommandCode
+	case "/usage":
+		provider = ProviderOpenCode
+	case "/user/balance":
+		provider = ProviderDeepSeek
+	default:
+		http.NotFound(w, r)
+		return
 	}
 
-	if len(resp.Routes) != 6 {
-		t.Fatalf("len(Routes) = %d, want 6", len(resp.Routes))
-	}
-	if resp.Routes[0].Method != http.MethodGet || resp.Routes[0].Path != "/plugins/commandcode/usage" {
-		t.Errorf("Route 0 mismatch: %+v", resp.Routes[0])
-	}
-	if resp.Routes[1].Method != http.MethodPost || resp.Routes[1].Path != "/plugins/commandcode/usage" {
-		t.Errorf("Route 1 mismatch: %+v", resp.Routes[1])
-	}
-	wantOpencode := []struct{ method, path string }{
-		{http.MethodGet, "/plugins/commandcode/opencode/usage"},
-		{http.MethodPost, "/plugins/commandcode/opencode/usage"},
-		{http.MethodGet, "/plugins/commandcode/all"},
-		{http.MethodPost, "/plugins/commandcode/all"},
-	}
-	for i, w := range wantOpencode {
-		if resp.Routes[2+i].Method != w.method || resp.Routes[2+i].Path != w.path {
-			t.Errorf("Route %d mismatch: got %+v, want %s %s", 2+i, resp.Routes[2+i], w.method, w.path)
-		}
+	auth := r.Header.Get("Authorization")
+	cookie := r.Header.Get("Cookie")
+	cred := strings.TrimPrefix(auth, "Bearer ")
+	if cred == "" {
+		cred = cookie
 	}
 
-	if len(resp.Resources) != 1 {
-		t.Fatalf("len(Resources) = %d, want 1", len(resp.Resources))
+	f.mu.Lock()
+	f.calls = append(f.calls, fakeCall{provider: provider, path: path, auth: auth, cookie: cookie})
+	f.mu.Unlock()
+
+	switch {
+	case strings.Contains(cred, "bad"):
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = w.Write([]byte(`{"error":"invalid credential ` + cred + ` secret-marker"}`))
+	case strings.Contains(cred, "boom"):
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write([]byte(`upstream exploded`))
 	}
-	if resp.Resources[0].Path != "/quota" || resp.Resources[0].Menu != "用量配额" {
-		t.Errorf("Resource 0 mismatch: %+v", resp.Resources[0])
-	}
-	if resp.Resources[0].Description != "Command Code + OpenCode Go 用量与限额卡片" {
-		t.Errorf("Resource Description mismatch: %+v", resp.Resources[0])
+
+	w.Header().Set("Content-Type", "application/json")
+	switch path {
+	case "/alpha/billing/credits", "/internal/billing/credits":
+		_, _ = w.Write([]byte(f.creditsBody))
+	case "/alpha/usage/summary", "/internal/usage/summary":
+		_, _ = w.Write([]byte(f.summaryBody))
+	case "/usage":
+		_, _ = w.Write([]byte(f.openCodeBody))
+	default:
+		_, _ = w.Write([]byte(f.deepSeekBody))
 	}
 }
 
-func TestHandleManagement_QuotaResource(t *testing.T) {
-	paths := []string{
-		"/quota",
-		"/v0/resource/plugins/commandcode/quota",
-	}
-
-	for _, p := range paths {
-		req := ManagementRequest{
-			Method: http.MethodGet,
-			Path:   p,
-		}
-		resp, err := HandleManagement(context.Background(), req, nil)
-		if err != nil {
-			t.Fatalf("HandleManagement error: %v", err)
-		}
-		if resp.StatusCode != http.StatusOK {
-			t.Errorf("StatusCode = %d, want 200", resp.StatusCode)
-		}
-		ct := resp.Headers["Content-Type"]
-		if len(ct) == 0 || !strings.Contains(ct[0], "text/html") {
-			t.Errorf("Content-Type = %v, want text/html", ct)
-		}
-		bodyStr := string(resp.Body)
-		if !strings.Contains(bodyStr, "用量配额") {
-			t.Errorf("Body does not contain expected menu text 用量配额")
-		}
-		if !strings.Contains(bodyStr, "v0.5.0") {
-			t.Errorf("Body does not contain version badge v0.5.0")
+// callsFor returns the upstream calls recorded for one provider.
+func (f *fakeProviders) callsFor(provider string) []fakeCall {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make([]fakeCall, 0, len(f.calls))
+	for _, call := range f.calls {
+		if call.provider == provider {
+			out = append(out, call)
 		}
 	}
+	return out
 }
 
-func TestHandleManagement_GetUsage(t *testing.T) {
-	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{
-			"credits": {"monthlyCredits": 888},
-			"windowLimits": {"fiveHour": {"used": 2, "cap": 20}}
-		}`))
-	}))
-	defer ts.Close()
-
-	SetHostCaller(nil)
-	SetDefaultHTTPClient(ts.Client())
-
-	cfg := &PluginConfig{
-		SessionToken: "configured-token",
-		APIBase:      ts.URL,
-	}
-
-	req := ManagementRequest{
-		Method: http.MethodGet,
-		Path:   "/v0/management/plugins/commandcode/usage",
-	}
-
-	resp, err := HandleManagement(context.Background(), req, cfg)
-	if err != nil {
-		t.Fatalf("HandleManagement error: %v", err)
-	}
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("StatusCode = %d, want 200, body=%s", resp.StatusCode, string(resp.Body))
-	}
-
-	var usage FormattedUsageResponse
-	if err := json.Unmarshal(resp.Body, &usage); err != nil {
-		t.Fatalf("Unmarshal body error: %v", err)
-	}
-	if !usage.OK {
-		t.Fatal("expected OK=true")
-	}
-	if usage.Credits.MonthlyCredits != 888 {
-		t.Errorf("MonthlyCredits = %v, want 888", usage.Credits.MonthlyCredits)
-	}
-}
-
-func TestHandleManagement_PostUsage(t *testing.T) {
-	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		cookie := r.Header.Get("Cookie")
-		if !strings.Contains(cookie, "post-token-999") {
-			w.WriteHeader(http.StatusUnauthorized)
-			return
-		}
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{
-			"credits": {"monthlyCredits": 666},
-			"windowLimits": {"fiveHour": {"used": 1, "cap": 10}}
-		}`))
-	}))
-	defer ts.Close()
-
-	SetHostCaller(nil)
-	SetDefaultHTTPClient(ts.Client())
-
-	reqBody, _ := json.Marshal(map[string]string{
-		"session_token": "post-token-999",
-		"api_base":      ts.URL,
+// mccRestoreGlobals snapshots the package HTTP globals and restores them after
+// the test, so a fake client or host caller never leaks into a peer test.
+func mccRestoreGlobals(t *testing.T) {
+	t.Helper()
+	prevClient := defaultHTTPClient
+	prevHost := hostCaller
+	t.Cleanup(func() {
+		SetDefaultHTTPClient(prevClient)
+		SetHostCaller(prevHost)
 	})
+	SetHostCaller(nil)
+}
 
-	req := ManagementRequest{
-		Method: http.MethodPost,
-		Path:   "/plugins/commandcode/usage",
-		Body:   reqBody,
-	}
-
-	resp, err := HandleManagement(context.Background(), req, nil)
-	if err != nil {
-		t.Fatalf("HandleManagement error: %v", err)
-	}
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("StatusCode = %d, want 200, body=%s", resp.StatusCode, string(resp.Body))
-	}
-
-	var usage FormattedUsageResponse
-	if err := json.Unmarshal(resp.Body, &usage); err != nil {
-		t.Fatalf("Unmarshal error: %v", err)
-	}
-	if usage.Credits.MonthlyCredits != 666 {
-		t.Errorf("MonthlyCredits = %v, want 666", usage.Credits.MonthlyCredits)
+// mccTestConfig builds a config pointing all three providers at the fake
+// upstream with an isolated state dir.
+func mccTestConfig(t *testing.T, upstreamURL string) *PluginConfig {
+	t.Helper()
+	return &PluginConfig{
+		APIBase:          upstreamURL,
+		OpenCodeAPIBase:  upstreamURL,
+		DeepSeekAPIBase:  upstreamURL,
+		StateDir:         t.TempDir(),
+		PointGranularity: time.Minute,
+		HistoryDays:      DefaultDeepSeekHistoryDays,
 	}
 }
 
-const mockOpencodeUsageJSON = `{"usage":{
-	"rolling": {"status":"ok","percent":4, "resetsAt":"2026-09-17T06:58:53.171Z"},
-	"weekly":  {"status":"ok","percent":46,"resetsAt":"2026-09-21T00:00:00.000Z"},
-	"monthly": {"status":"ok","percent":23,"resetsAt":"2026-10-14T09:13:49.000Z"}
-}}`
+// mccCall dispatches one management request and returns status + raw body.
+func mccCall(t *testing.T, method, path string, body []byte, query map[string][]string, cfg *PluginConfig) (int, []byte) {
+	t.Helper()
+	resp, err := HandleManagement(context.Background(), ManagementRequest{
+		Method: method,
+		Path:   path,
+		Body:   body,
+		Query:  query,
+	}, cfg)
+	if err != nil {
+		t.Fatalf("HandleManagement(%s %s) error: %v", method, path, err)
+	}
+	ct := resp.Headers["Content-Type"]
+	if len(ct) == 0 || !strings.Contains(ct[0], "application/json") {
+		t.Fatalf("Content-Type = %v, want application/json", ct)
+	}
+	return resp.StatusCode, resp.Body
+}
 
-// mockOpencodeUsageJSONFuture returns the same usage envelope but with reset
-// timestamps relative to now. The hardcoded dates in mockOpencodeUsageJSON
-// eventually fall into the past (weekly 2026-09-21 did), which makes
-// weekly.ResetInSeconds = 0 and breaks the `want > 0` assertion in
-// TestHandleManagement_OpencodeUsageRoute. Use this fixture for tests that
-// assert positive reset_in_seconds.
-func mockOpencodeUsageJSONFuture() string {
+// mccProviderAccounts decodes a ProviderAccounts body.
+func mccProviderAccounts(t *testing.T, body []byte) ProviderAccounts {
+	t.Helper()
+	var got ProviderAccounts
+	if err := json.Unmarshal(body, &got); err != nil {
+		t.Fatalf("decode ProviderAccounts: %v (body=%s)", err, body)
+	}
+	return got
+}
+
+// mccAllProviders decodes an AllProvidersResponse body.
+func mccAllProviders(t *testing.T, body []byte) AllProvidersResponse {
+	t.Helper()
+	var got AllProvidersResponse
+	if err := json.Unmarshal(body, &got); err != nil {
+		t.Fatalf("decode AllProvidersResponse: %v (body=%s)", err, body)
+	}
+	return got
+}
+
+// mccPostBody builds a POST body holding one provider's key list.
+func mccPostBody(field string, keys []string) []byte {
+	body, err := json.Marshal(map[string]any{field: keys})
+	if err != nil {
+		panic(err)
+	}
+	return body
+}
+
+// mccDecodeAccounts decodes the raw account objects of a body so tests can
+// assert field presence (not just non-zero values).
+func mccDecodeAccounts(t *testing.T, body []byte, providers ...string) map[string][]map[string]any {
+	t.Helper()
+	var doc struct {
+		Providers map[string]struct {
+			Accounts []map[string]any `json:"accounts"`
+		} `json:"providers"`
+	}
+	if err := json.Unmarshal(body, &doc); err != nil {
+		t.Fatalf("decode raw accounts: %v", err)
+	}
+	out := make(map[string][]map[string]any, len(providers))
+	for _, provider := range providers {
+		out[provider] = doc.Providers[provider].Accounts
+	}
+	return out
+}
+
+// mockOpencodeUsageJSON is the shared OpenCode Go usage fixture. It lives here
+// because management_test.go has always hosted it and usage_test.go still
+// references it; the reset timestamps are relative to process start so no test
+// depends on a hardcoded calendar date.
+var mockOpencodeUsageJSON = mockOpenCodeUsageJSONFixture()
+
+func mockOpenCodeUsageJSONFixture() string {
 	now := time.Now().UTC()
 	ts := func(d time.Duration) string {
 		return now.Add(d).Format("2006-01-02T15:04:05.000Z")
@@ -194,973 +252,922 @@ func mockOpencodeUsageJSONFuture() string {
 }}`, ts(2*time.Hour), ts(72*time.Hour), ts(30*24*time.Hour))
 }
 
-// Verifies that /plugins/commandcode/opencode/usage is matched by the dedicated
-// OpenCode handler and NOT swallowed by the generic "/usage" suffix match
-// (which would route it to the Command Code handler).
-func TestHandleManagement_OpencodeUsageRoute(t *testing.T) {
-	var sawAuthHeader bool
-	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/usage" {
-			t.Errorf("unexpected path %s, want /usage (Command Code handler must not be hit)", r.URL.Path)
-			http.NotFound(w, r)
-			return
-		}
-		if got := r.Header.Get("Authorization"); got != "Bearer sk-opencode-override" {
-			t.Errorf("Authorization = %q, want Bearer sk-opencode-override", got)
-		}
-		if r.Header.Get("Cookie") != "" {
-			t.Errorf("unexpected Cookie header on opencode request: %q", r.Header.Get("Cookie"))
-		}
-		sawAuthHeader = true
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(mockOpencodeUsageJSONFuture()))
-	}))
-	defer ts.Close()
+// ---------------------------------------------------------------------------
+// Route table and resource page.
+// ---------------------------------------------------------------------------
 
-	SetHostCaller(nil)
-	SetDefaultHTTPClient(ts.Client())
-	defer func() {
-		SetDefaultHTTPClient(&http.Client{Timeout: 15 * time.Second})
-	}()
-
-	reqBody, _ := json.Marshal(map[string]string{
-		"opencode_api_key":  "sk-opencode-override",
-		"opencode_api_base": ts.URL,
-	})
-
-	for _, tc := range []struct {
-		method string
-		body   []byte
-	}{
-		{http.MethodPost, reqBody},
-		// GET with configured plugin config (no query override by design).
-	} {
-		t.Run(tc.method, func(t *testing.T) {
-			cfg := &PluginConfig{
-				OpenCodeAPIKey:  "sk-configured",
-				OpenCodeAPIBase: ts.URL,
-			}
-			req := ManagementRequest{
-				Method: tc.method,
-				Path:   "/v0/management/plugins/commandcode/opencode/usage",
-				Body:   tc.body,
-			}
-			resp, err := HandleManagement(context.Background(), req, cfg)
-			if err != nil {
-				t.Fatalf("HandleManagement error: %v", err)
-			}
-			if resp.StatusCode != http.StatusOK {
-				t.Fatalf("StatusCode = %d, want 200, body=%s", resp.StatusCode, string(resp.Body))
-			}
-			// v0.4.0: the response is the multi-key envelope even for a single key.
-			var usage OpenCodeMultiKeyResponse
-			if err := json.Unmarshal(resp.Body, &usage); err != nil {
-				t.Fatalf("unmarshal body error: %v", err)
-			}
-			if !usage.OK || usage.Provider != "opencode_go" {
-				t.Fatalf("unexpected response: ok=%v provider=%q", usage.OK, usage.Provider)
-			}
-			if len(usage.Keys) != 1 || !usage.Keys[0].OK {
-				t.Fatalf("expected exactly one successful key, got %+v", usage.Keys)
-			}
-			if usage.Keys[0].Windows == nil {
-				t.Fatal("keys[0].windows = nil, want non-nil on success")
-			}
-			if usage.Keys[0].Windows.Rolling.Percent != 4 || usage.Keys[0].Windows.Weekly.Percent != 46 || usage.Keys[0].Windows.Monthly.Percent != 23 {
-				t.Errorf("windows percents = %v/%v/%v, want 4/46/23",
-					usage.Keys[0].Windows.Rolling.Percent, usage.Keys[0].Windows.Weekly.Percent, usage.Keys[0].Windows.Monthly.Percent)
-			}
-			if usage.Keys[0].Windows.Weekly.ResetInSeconds <= 0 {
-				t.Errorf("weekly reset_in_seconds = %d, want > 0", usage.Keys[0].Windows.Weekly.ResetInSeconds)
-			}
-			// The raw key from the POST body must never appear in the response.
-			if strings.Contains(string(resp.Body), "sk-opencode-override") && tc.method == http.MethodPost {
-				t.Errorf("response leaks the raw override key: %s", string(resp.Body))
-			}
-		})
+func TestRegisterManagement_Routes(t *testing.T) {
+	resp, err := RegisterManagement()
+	if err != nil {
+		t.Fatalf("RegisterManagement error: %v", err)
 	}
 
-	if !sawAuthHeader {
-		t.Fatal("upstream never received Authorization header")
+	want := []ManagementRoute{
+		{Method: http.MethodGet, Path: "/plugins/commandcode/usage"},
+		{Method: http.MethodPost, Path: "/plugins/commandcode/usage"},
+		{Method: http.MethodGet, Path: "/plugins/commandcode/opencode/usage"},
+		{Method: http.MethodPost, Path: "/plugins/commandcode/opencode/usage"},
+		{Method: http.MethodGet, Path: "/plugins/commandcode/deepseek/usage"},
+		{Method: http.MethodPost, Path: "/plugins/commandcode/deepseek/usage"},
+		{Method: http.MethodGet, Path: "/plugins/commandcode/all"},
+		{Method: http.MethodPost, Path: "/plugins/commandcode/all"},
+	}
+	if len(resp.Routes) != len(want) {
+		t.Fatalf("len(Routes) = %d, want %d (%+v)", len(resp.Routes), len(want), resp.Routes)
+	}
+	for i, w := range want {
+		got := resp.Routes[i]
+		if got.Method != w.Method || got.Path != w.Path {
+			t.Errorf("route %d = %s %s, want %s %s", i, got.Method, got.Path, w.Method, w.Path)
+		}
+		if strings.TrimSpace(got.Description) == "" {
+			t.Errorf("route %d (%s %s) has no Description", i, got.Method, got.Path)
+		}
+		if got.Menu != "" {
+			t.Errorf("route %d (%s %s) Menu = %q, want empty", i, got.Method, got.Path, got.Menu)
+		}
+	}
+
+	if len(resp.Resources) != 1 {
+		t.Fatalf("len(Resources) = %d, want 1", len(resp.Resources))
+	}
+	resource := resp.Resources[0]
+	if resource.Path != "/quota" || resource.Menu != "用量配额" {
+		t.Errorf("resource = %+v", resource)
+	}
+	if resource.Description != "Command Code + OpenCode Go + DeepSeek 官方 用量与限额卡片" {
+		t.Errorf("resource.Description = %q", resource.Description)
 	}
 }
 
-// /opencode/usage status matrix (v0.4.0): >=1 key success → 200; one success
-// + one 401 → 200 with keys[1].ok=false and no windows; all 401 → 502; no
-// keys configured → 400 with the "no opencode api keys configured" prefix.
-func TestHandleManagement_OpencodeUsage_MultiKeyMatrix(t *testing.T) {
-	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.Header.Get("Authorization") {
-		case "Bearer sk-good-AAAA", "Bearer sk-good-ZZZZ":
-			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(mockOpencodeUsageJSON))
-		default:
-			w.WriteHeader(http.StatusUnauthorized)
-			_, _ = w.Write([]byte(`{"error":"invalid api key"}`))
-		}
-	}))
-	defer ts.Close()
+func TestHandleManagement_QuotaResource(t *testing.T) {
+	mccRestoreGlobals(t)
 
-	SetHostCaller(nil)
-	SetDefaultHTTPClient(ts.Client())
-	defer func() {
-		SetDefaultHTTPClient(&http.Client{Timeout: 15 * time.Second})
-	}()
-
-	postKeys := func(keys ...string) ManagementRequest {
-		body, _ := json.Marshal(map[string]any{
-			"opencode_api_keys": keys,
-			"opencode_api_base": ts.URL,
-		})
-		return ManagementRequest{
-			Method: http.MethodPost,
-			Path:   "/plugins/commandcode/opencode/usage",
-			Body:   body,
-		}
-	}
-
-	t.Run("both keys succeed → 200", func(t *testing.T) {
-		resp, err := HandleManagement(context.Background(), postKeys("sk-good-AAAA", "sk-good-ZZZZ"), nil)
-		if err != nil {
-			t.Fatalf("HandleManagement error: %v", err)
-		}
-		if resp.StatusCode != http.StatusOK {
-			t.Fatalf("StatusCode = %d, want 200, body=%s", resp.StatusCode, string(resp.Body))
-		}
-		var usage OpenCodeMultiKeyResponse
-		if err := json.Unmarshal(resp.Body, &usage); err != nil {
-			t.Fatalf("unmarshal error: %v", err)
-		}
-		if !usage.OK || len(usage.Keys) != 2 || !usage.Keys[0].OK || !usage.Keys[1].OK {
-			t.Errorf("unexpected response: %+v", usage)
-		}
-		if usage.Error != "" {
-			t.Errorf("top-level error = %q, want empty when keys are configured", usage.Error)
-		}
-	})
-
-	t.Run("one success one 401 → 200 with failed key isolated", func(t *testing.T) {
-		resp, err := HandleManagement(context.Background(), postKeys("sk-good-AAAA", "sk-bad-BBBB"), nil)
-		if err != nil {
-			t.Fatalf("HandleManagement error: %v", err)
-		}
-		if resp.StatusCode != http.StatusOK {
-			t.Fatalf("StatusCode = %d, want 200 (>=1 key succeeded), body=%s", resp.StatusCode, string(resp.Body))
-		}
-		var usage OpenCodeMultiKeyResponse
-		if err := json.Unmarshal(resp.Body, &usage); err != nil {
-			t.Fatalf("unmarshal error: %v", err)
-		}
-		if !usage.OK || len(usage.Keys) != 2 {
-			t.Fatalf("unexpected response: %+v", usage)
-		}
-		if !usage.Keys[0].OK || usage.Keys[0].Windows == nil {
-			t.Errorf("keys[0] = %+v, want ok with windows", usage.Keys[0])
-		}
-		if usage.Keys[1].OK || usage.Keys[1].Windows != nil {
-			t.Errorf("keys[1] = %+v, want not-ok with nil windows", usage.Keys[1])
-		}
-		if usage.Keys[1].StatusCode != http.StatusUnauthorized {
-			t.Errorf("keys[1].status_code = %d, want 401", usage.Keys[1].StatusCode)
-		}
-		// windows must be omitted from the JSON for the failed key, not
-		// serialized as null or a zero-value struct.
-		var raw struct {
-			Keys []struct {
-				Windows json.RawMessage `json:"windows"`
-			} `json:"keys"`
-		}
-		if err := json.Unmarshal(resp.Body, &raw); err != nil {
-			t.Fatalf("unmarshal raw error: %v", err)
-		}
-		if len(raw.Keys[1].Windows) != 0 {
-			t.Errorf("keys[1].windows in JSON = %s, want omitted", string(raw.Keys[1].Windows))
-		}
-		if !strings.Contains(usage.Keys[1].Error, "opencode upstream returned 401") {
-			t.Errorf("keys[1].error = %q, want upstream 401 mention", usage.Keys[1].Error)
-		}
-		if strings.Contains(string(resp.Body), "sk-bad-BBBB") {
-			t.Errorf("response leaks the raw key: %s", string(resp.Body))
-		}
-	})
-
-	t.Run("all keys 401 → 502", func(t *testing.T) {
-		resp, err := HandleManagement(context.Background(), postKeys("sk-bad-CCCC", "sk-bad-DDDD"), nil)
-		if err != nil {
-			t.Fatalf("HandleManagement error: %v", err)
-		}
-		if resp.StatusCode != http.StatusBadGateway {
-			t.Fatalf("StatusCode = %d, want 502 (all keys upstream-failed), body=%s", resp.StatusCode, string(resp.Body))
-		}
-		var usage OpenCodeMultiKeyResponse
-		if err := json.Unmarshal(resp.Body, &usage); err != nil {
-			t.Fatalf("unmarshal error: %v", err)
-		}
-		if usage.OK {
-			t.Errorf("OK = true, want false when all keys fail")
-		}
-		if usage.Error != "" {
-			t.Errorf("top-level error = %q, want empty (per-key errors carry the detail)", usage.Error)
-		}
-	})
-
-	t.Run("no keys configured → 400", func(t *testing.T) {
-		req := ManagementRequest{
+	for _, path := range []string{"/quota", "/quota/", "/v0/resource/plugins/commandcode/quota"} {
+		resp, err := HandleManagement(context.Background(), ManagementRequest{
 			Method: http.MethodGet,
-			Path:   "/v0/management/plugins/commandcode/opencode/usage",
-		}
-		resp, err := HandleManagement(context.Background(), req, &PluginConfig{})
+			Path:   path,
+		}, nil)
 		if err != nil {
-			t.Fatalf("HandleManagement error: %v", err)
-		}
-		if resp.StatusCode != http.StatusBadRequest {
-			t.Fatalf("StatusCode = %d, want 400, body=%s", resp.StatusCode, string(resp.Body))
-		}
-		var usage OpenCodeMultiKeyResponse
-		if err := json.Unmarshal(resp.Body, &usage); err != nil {
-			t.Fatalf("unmarshal error: %v", err)
-		}
-		if !strings.HasPrefix(usage.Error, "no opencode api keys configured") {
-			t.Errorf("top-level error = %q, want prefix 'no opencode api keys configured'", usage.Error)
-		}
-	})
-
-	t.Run("POST body opencode_api_keys overrides config and wins over scalar", func(t *testing.T) {
-		body, _ := json.Marshal(map[string]any{
-			"opencode_api_key":  "sk-scalar-must-lose",
-			"opencode_api_keys": []string{"sk-good-AAAA"},
-			"opencode_api_base": ts.URL,
-		})
-		req := ManagementRequest{
-			Method: http.MethodPost,
-			Path:   "/plugins/commandcode/opencode/usage",
-			Body:   body,
-		}
-		cfg := &PluginConfig{OpenCodeAPIKey: "sk-config-must-lose", OpenCodeAPIBase: ts.URL}
-		resp, err := HandleManagement(context.Background(), req, cfg)
-		if err != nil {
-			t.Fatalf("HandleManagement error: %v", err)
+			t.Fatalf("HandleManagement(%s) error: %v", path, err)
 		}
 		if resp.StatusCode != http.StatusOK {
-			t.Fatalf("StatusCode = %d, want 200, body=%s", resp.StatusCode, string(resp.Body))
+			t.Errorf("%s: StatusCode = %d, want 200", path, resp.StatusCode)
 		}
-		var usage OpenCodeMultiKeyResponse
-		if err := json.Unmarshal(resp.Body, &usage); err != nil {
-			t.Fatalf("unmarshal error: %v", err)
+		ct := resp.Headers["Content-Type"]
+		if len(ct) == 0 || !strings.Contains(ct[0], "text/html") {
+			t.Errorf("%s: Content-Type = %v, want text/html", path, ct)
 		}
-		if len(usage.Keys) != 1 || usage.Keys[0].KeyID != MaskAPIKey("sk-good-AAAA") {
-			t.Errorf("keys = %+v, want only the body-list key (list wins over scalar and config)", usage.Keys)
+
+		page := string(resp.Body)
+		mustContain := []string{
+			"用量配额",
+			"v0.6.0",
+			"ccAccounts",
+			"ocAccounts",
+			"dsAccounts",
+		}
+		for _, needle := range mustContain {
+			if !strings.Contains(page, needle) {
+				t.Errorf("%s: page is missing %q", path, needle)
+			}
+		}
+		// v0.6.0 deleted the provider-box wrapper, the worst-of badge and the
+		// cross-account credit total.
+		mustNotContain := []string{
+			"all-provider-card",
+			"allBadge",
+			"valTotalCredits",
+		}
+		for _, needle := range mustNotContain {
+			if strings.Contains(page, needle) {
+				t.Errorf("%s: page still contains v0.5.0 aggregate %q", path, needle)
+			}
+		}
+	}
+}
+
+func TestHandleManagement_Routing(t *testing.T) {
+	mccRestoreGlobals(t)
+	upstream := newFakeProviders(t)
+	SetDefaultHTTPClient(upstream.server.Client())
+
+	cfg := mccTestConfig(t, upstream.server.URL)
+	cfg.CommandCodeCreds = []Credential{{APIKey: "cc-good-000000001"}}
+	cfg.OpenCodeCreds = []Credential{{APIKey: "oc-good-000000001"}}
+	cfg.DeepSeekCreds = []Credential{{APIKey: "ds-good-000000001"}}
+
+	t.Run("provider sub-paths are not swallowed by the commandcode handler", func(t *testing.T) {
+		cases := []struct {
+			path  string
+			label string
+		}{
+			{pathOpenCodeUsage, ProviderLabelOpenCode},
+			{pathDeepSeekUsage, ProviderLabelDeepSeek},
+			{pathCommandCodeUsage, ProviderLabelCommandCode},
+		}
+		for _, tc := range cases {
+			status, body := mccCall(t, http.MethodGet, tc.path, nil, nil, cfg)
+			if status != http.StatusOK {
+				t.Fatalf("%s: status = %d, want 200 (body=%s)", tc.path, status, body)
+			}
+			got := mccProviderAccounts(t, body)
+			if got.Provider != tc.label {
+				t.Errorf("%s: provider = %q, want %q", tc.path, got.Provider, tc.label)
+			}
+		}
+	})
+
+	t.Run("host prefixed paths still route", func(t *testing.T) {
+		for _, path := range []string{pathOpenCodeUsage, pathDeepSeekUsage} {
+			status, body := mccCall(t, http.MethodGet, "/v0/management"+path, nil, nil, cfg)
+			if status != http.StatusOK {
+				t.Fatalf("prefixed %s: status = %d (body=%s)", path, status, body)
+			}
+		}
+	})
+
+	t.Run("unknown path is 404", func(t *testing.T) {
+		status, _ := mccCall(t, http.MethodGet, "/plugins/commandcode/nope", nil, nil, cfg)
+		if status != http.StatusNotFound {
+			t.Errorf("status = %d, want 404", status)
+		}
+	})
+
+	t.Run("unsupported method is 405", func(t *testing.T) {
+		for _, tc := range []struct{ method, path string }{
+			{http.MethodPut, pathAllProviders},
+			{http.MethodDelete, pathCommandCodeUsage},
+			{http.MethodPatch, pathOpenCodeUsage},
+			{http.MethodPut, pathDeepSeekUsage},
+		} {
+			status, _ := mccCall(t, tc.method, tc.path, nil, nil, cfg)
+			if status != http.StatusMethodNotAllowed {
+				t.Errorf("%s %s: status = %d, want 405", tc.method, tc.path, status)
+			}
 		}
 	})
 }
 
-// Regression: /plugins/commandcode/all must not be swallowed by the generic
-// "/usage" suffix match nor miss its dedicated handler.
-func TestHandleManagement_AllRoute_BothProvidersOK(t *testing.T) {
-	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch {
-		case r.URL.Path == "/usage" && r.Header.Get("Authorization") != "":
-			_, _ = w.Write([]byte(mockOpencodeUsageJSON))
-		case r.URL.Path == "/internal/billing/credits":
-			_, _ = w.Write([]byte(`{"credits":{"monthlyCredits":888},"windowLimits":{"fiveHour":{"used":2,"cap":20}}}`))
-		case r.URL.Path == "/internal/usage/summary":
-			_, _ = w.Write([]byte(`{"totalMonthlyCredits": 100}`))
-		default:
-			t.Errorf("unexpected upstream request: %s %s", r.Method, r.URL.Path)
-			http.NotFound(w, r)
+// ---------------------------------------------------------------------------
+// Per-provider handler matrix.
+// ---------------------------------------------------------------------------
+
+// providerMatrixCase describes one provider endpoint for the shared matrix.
+type providerMatrixCase struct {
+	name     string
+	provider string
+	path     string
+	// credsField is the POST body field carrying the credential list.
+	credsField string
+	assign     func(cfg *PluginConfig, creds []Credential)
+	noCreds    string // local-missing error prefix
+	check      func(t *testing.T, acc Account)
+}
+
+func providerMatrixCases() []providerMatrixCase {
+	checkCommandCode := func(t *testing.T, acc Account) {
+		t.Helper()
+		if acc.Plan == nil {
+			t.Error("plan missing")
 		}
-	}))
-	defer ts.Close()
-
-	SetHostCaller(nil)
-	SetDefaultHTTPClient(ts.Client())
-	defer func() {
-		SetDefaultHTTPClient(&http.Client{Timeout: 15 * time.Second})
-	}()
-
-	cfg := &PluginConfig{
-		SessionToken:    "configured-token",
-		APIBase:         ts.URL,
-		OpenCodeAPIKey:  "sk-configured",
-		OpenCodeAPIBase: ts.URL,
-	}
-
-	req := ManagementRequest{
-		Method: http.MethodGet,
-		Path:   "/v0/management/plugins/commandcode/all",
-	}
-	resp, err := HandleManagement(context.Background(), req, cfg)
-	if err != nil {
-		t.Fatalf("HandleManagement error: %v", err)
-	}
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("StatusCode = %d, want 200, body=%s", resp.StatusCode, string(resp.Body))
-	}
-
-	var all AllUsageResponse
-	if err := json.Unmarshal(resp.Body, &all); err != nil {
-		t.Fatalf("unmarshal body error: %v", err)
-	}
-	if !all.OK {
-		t.Fatal("expected ok=true when both providers succeed")
-	}
-	if len(all.CommandCode) == 0 || len(all.OpenCode) == 0 {
-		t.Fatalf("expected both provider payloads, got commandcode=%d bytes opencode=%d bytes",
-			len(all.CommandCode), len(all.OpenCode))
-	}
-	if len(all.Errors) != 0 {
-		t.Errorf("expected empty errors map, got %v", all.Errors)
-	}
-
-	var ccUsage FormattedUsageResponse
-	if err := json.Unmarshal(all.CommandCode, &ccUsage); err != nil || !ccUsage.OK {
-		t.Errorf("commandcode payload invalid: err=%v usage=%+v", err, ccUsage)
-	}
-	// v0.4.0: the opencode field carries the multi-key envelope.
-	var ocUsage OpenCodeMultiKeyResponse
-	if err := json.Unmarshal(all.OpenCode, &ocUsage); err != nil || !ocUsage.OK {
-		t.Errorf("opencode payload invalid: err=%v usage=%+v", err, ocUsage)
-	}
-	if len(ocUsage.Keys) != 1 || !ocUsage.Keys[0].OK || ocUsage.Keys[0].Windows == nil {
-		t.Errorf("opencode keys = %+v, want one successful key with windows", ocUsage.Keys)
-	}
-}
-
-// Partial failure: one provider fails upstream → ok stays true, the failed
-// provider's field is omitted and the error lands in the errors map.
-func TestHandleManagement_AllUsage_PartialFailure(t *testing.T) {
-	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch {
-		case r.URL.Path == "/usage" && r.Header.Get("Authorization") != "":
-			w.WriteHeader(http.StatusInternalServerError)
-			_, _ = w.Write([]byte(`{"error":"upstream exploded"}`))
-		case r.URL.Path == "/internal/billing/credits":
-			_, _ = w.Write([]byte(`{"credits":{"monthlyCredits":888},"windowLimits":{"fiveHour":{"used":2,"cap":20}}}`))
-		case r.URL.Path == "/internal/usage/summary":
-			_, _ = w.Write([]byte(`{"totalMonthlyCredits": 100}`))
-		default:
-			t.Errorf("unexpected upstream request: %s %s", r.Method, r.URL.Path)
-			http.NotFound(w, r)
+		if acc.Credits == nil {
+			t.Fatal("credits missing")
 		}
-	}))
-	defer ts.Close()
-
-	SetHostCaller(nil)
-	SetDefaultHTTPClient(ts.Client())
-	defer func() {
-		SetDefaultHTTPClient(&http.Client{Timeout: 15 * time.Second})
-	}()
-
-	cfg := &PluginConfig{
-		SessionToken:    "configured-token",
-		APIBase:         ts.URL,
-		OpenCodeAPIKey:  "sk-configured",
-		OpenCodeAPIBase: ts.URL,
-	}
-
-	req := ManagementRequest{
-		Method: http.MethodPost,
-		Path:   "/plugins/commandcode/all",
-	}
-	resp, err := HandleManagement(context.Background(), req, cfg)
-	if err != nil {
-		t.Fatalf("HandleManagement error: %v", err)
-	}
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("StatusCode = %d, want 200 (partial failure), body=%s", resp.StatusCode, string(resp.Body))
-	}
-
-	var all AllUsageResponse
-	if err := json.Unmarshal(resp.Body, &all); err != nil {
-		t.Fatalf("unmarshal body error: %v", err)
-	}
-	if !all.OK {
-		t.Error("expected ok=true despite one provider failing")
-	}
-	if len(all.CommandCode) == 0 {
-		t.Error("expected successful commandcode payload to be present")
-	}
-	if _, present := all.Errors["opencode"]; !present {
-		t.Errorf("expected errors[opencode] to be set, got %v", all.Errors)
-	}
-	// v0.4.0: a configured-but-failed key is an upstream failure; with the
-	// single configured key failing, the aggregate message is "all N keys failed".
-	if !strings.Contains(all.Errors["opencode"], "all 1 opencode keys failed") {
-		t.Errorf("errors[opencode] = %q, want it to mention 'all 1 opencode keys failed'", all.Errors["opencode"])
-	}
-	// opencode field must be omitted (omitempty), not serialized as "null".
-	if strings.Contains(string(resp.Body), `"opencode":null`) {
-		t.Errorf("opencode field serialized as null: %s", string(resp.Body))
-	}
-}
-
-// All providers fail because credentials are missing → 400.
-func TestHandleManagement_AllUsage_AllMissingConfig(t *testing.T) {
-	SetHostCaller(nil)
-	SetDefaultHTTPClient(&http.Client{Timeout: 15 * time.Second})
-
-	req := ManagementRequest{
-		Method: http.MethodGet,
-		Path:   "/v0/management/plugins/commandcode/all",
-	}
-	resp, err := HandleManagement(context.Background(), req, nil)
-	if err != nil {
-		t.Fatalf("HandleManagement error: %v", err)
-	}
-	if resp.StatusCode != http.StatusBadRequest {
-		t.Fatalf("StatusCode = %d, want 400, body=%s", resp.StatusCode, string(resp.Body))
-	}
-
-	var all AllUsageResponse
-	if err := json.Unmarshal(resp.Body, &all); err != nil {
-		t.Fatalf("unmarshal body error: %v", err)
-	}
-	if all.OK {
-		t.Error("expected ok=false")
-	}
-	if _, present := all.Errors["commandcode"]; !present {
-		t.Errorf("expected errors[commandcode], got %v", all.Errors)
-	}
-	if _, present := all.Errors["opencode"]; !present {
-		t.Errorf("expected errors[opencode], got %v", all.Errors)
-	}
-}
-
-// Regression for the acceptance review finding: an upstream 400 passed
-// through by executeUsageQuery must NOT be classified as a local
-// configuration problem — all-upstream-failure must yield 502, not 400.
-func TestHandleManagement_AllUsage_Upstream400NotMisclassified(t *testing.T) {
-	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusBadRequest)
-		_, _ = w.Write([]byte(`{"error":"bad request from upstream"}`))
-	}))
-	defer ts.Close()
-	SetHostCaller(nil)
-	SetDefaultHTTPClient(ts.Client())
-	defer SetDefaultHTTPClient(&http.Client{Timeout: 15 * time.Second})
-
-	cfgYAML := []byte("session_token: testtoken\napi_base: " + ts.URL + "\nopencode_api_key: sk-test\nopencode_api_base: " + ts.URL + "\n")
-	cfg := NewPlugin()
-	if err := cfg.config.UpdateFromYAML(cfgYAML); err != nil {
-		t.Fatalf("UpdateFromYAML: %v", err)
-	}
-
-	req := ManagementRequest{
-		Method: http.MethodGet,
-		Path:   "/v0/management/plugins/commandcode/all",
-	}
-	resp, err := HandleManagement(context.Background(), req, cfg.config)
-	if err != nil {
-		t.Fatalf("HandleManagement error: %v", err)
-	}
-	if resp.StatusCode != http.StatusBadGateway {
-		t.Fatalf("StatusCode = %d, want 502 (upstream 400 must not be misread as local missing config), body=%s", resp.StatusCode, string(resp.Body))
-	}
-}
-
-// /all matrix (v0.4.0): Command Code upstream down + all opencode keys 401
-// → every failure is upstream → 502, with the aggregate "all N keys failed"
-// message in errors["opencode"].
-func TestHandleManagement_AllUsage_CCUpstreamDown_OpenCodeAll401(t *testing.T) {
-	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/usage":
-			w.WriteHeader(http.StatusUnauthorized)
-			_, _ = w.Write([]byte(`{"error":"invalid api key"}`))
-		default: // commandcode internal endpoints
-			w.WriteHeader(http.StatusInternalServerError)
-			_, _ = w.Write([]byte(`{"error":"cc exploded"}`))
+		if acc.Credits.Monthly != "100.00" || acc.Credits.Opensource != "0.00" || acc.Credits.Available != "100.00" {
+			t.Errorf("credits = %+v", acc.Credits)
 		}
-	}))
-	defer ts.Close()
-
-	SetHostCaller(nil)
-	SetDefaultHTTPClient(ts.Client())
-	defer func() {
-		SetDefaultHTTPClient(&http.Client{Timeout: 15 * time.Second})
-	}()
-
-	cfg := &PluginConfig{
-		SessionToken:    "configured-token",
-		APIBase:         ts.URL,
-		OpenCodeCreds:   []Credential{{APIKey: "sk-bad-AAAA"}, {APIKey: "sk-bad-BBBB"}},
-		OpenCodeAPIBase: ts.URL,
+		if acc.Windows == nil || acc.Windows.Rolling5h == nil || acc.Windows.Weekly == nil {
+			t.Fatalf("windows = %+v", acc.Windows)
+		}
+		if acc.Windows.Monthly == nil {
+			t.Error("monthly window missing (billing summary not applied)")
+		}
+		if acc.Windows.Rolling5h.Percent != 10 {
+			t.Errorf("rolling percent = %v, want 10", acc.Windows.Rolling5h.Percent)
+		}
+		if acc.Windows.Rolling5h.Used != "10.00" || acc.Windows.Rolling5h.Cap != "100.00" {
+			t.Errorf("rolling money = %q/%q", acc.Windows.Rolling5h.Used, acc.Windows.Rolling5h.Cap)
+		}
 	}
 
-	req := ManagementRequest{
-		Method: http.MethodGet,
-		Path:   "/v0/management/plugins/commandcode/all",
-	}
-	resp, err := HandleManagement(context.Background(), req, cfg)
-	if err != nil {
-		t.Fatalf("HandleManagement error: %v", err)
-	}
-	if resp.StatusCode != http.StatusBadGateway {
-		t.Fatalf("StatusCode = %d, want 502 (all failures upstream), body=%s", resp.StatusCode, string(resp.Body))
+	checkOpenCode := func(t *testing.T, acc Account) {
+		t.Helper()
+		if acc.Windows == nil || acc.Windows.Rolling5h == nil || acc.Windows.Weekly == nil || acc.Windows.Monthly == nil {
+			t.Fatalf("windows = %+v", acc.Windows)
+		}
+		if acc.Windows.Rolling5h.Percent != 10 || acc.Windows.Weekly.Percent != 20 || acc.Windows.Monthly.Percent != 30 {
+			t.Errorf("percents = %v/%v/%v", acc.Windows.Rolling5h.Percent, acc.Windows.Weekly.Percent, acc.Windows.Monthly.Percent)
+		}
+		if acc.Windows.Rolling5h.Used != "" {
+			t.Errorf("opencode window carries money %q, want omitted", acc.Windows.Rolling5h.Used)
+		}
+		if acc.Credits != nil || acc.Plan != nil {
+			t.Errorf("opencode account must not carry commandcode plan/credits: %+v", acc)
+		}
 	}
 
-	var all AllUsageResponse
-	if err := json.Unmarshal(resp.Body, &all); err != nil {
-		t.Fatalf("unmarshal body error: %v", err)
+	checkDeepSeek := func(t *testing.T, acc Account) {
+		t.Helper()
+		if acc.Balance == nil {
+			t.Fatal("balance missing")
+		}
+		if !acc.Balance.Available {
+			t.Error("balance.available = false, want true")
+		}
+		if len(acc.Balance.Entries) != 1 {
+			t.Fatalf("balance entries = %+v", acc.Balance.Entries)
+		}
+		entry := acc.Balance.Entries[0]
+		if entry.Currency != "CNY" || entry.Symbol != "¥" || entry.Total != "53.57" || entry.Granted != "10.00" || entry.ToppedUp != "43.57" {
+			t.Errorf("balance entry = %+v", entry)
+		}
+		if acc.Balance.PrimaryCurrency != "CNY" {
+			t.Errorf("primary currency = %q", acc.Balance.PrimaryCurrency)
+		}
+		if acc.Spend == nil {
+			t.Fatal("spend missing")
+		}
+		if acc.Spend.Basis != spendBasisBalanceDelta {
+			t.Errorf("spend basis = %q", acc.Spend.Basis)
+		}
+		if acc.Spend.Currency != "CNY" || acc.Spend.Symbol != "¥" {
+			t.Errorf("spend currency/symbol = %q/%q", acc.Spend.Currency, acc.Spend.Symbol)
+		}
+		if acc.Spend.Today == "" || acc.Spend.Last7d == "" || acc.Spend.Last30d == "" {
+			t.Errorf("spend windows incomplete: %+v", acc.Spend)
+		}
+		if acc.Windows != nil || acc.Plan != nil || acc.Credits != nil {
+			t.Errorf("deepseek account must not carry commandcode windows: %+v", acc)
+		}
 	}
-	if all.OK {
-		t.Error("expected ok=false")
-	}
-	if !strings.Contains(all.Errors["opencode"], "all 2 opencode keys failed") {
-		t.Errorf("errors[opencode] = %q, want 'all 2 opencode keys failed'", all.Errors["opencode"])
+
+	return []providerMatrixCase{
+		{
+			name:       "commandcode",
+			provider:   ProviderCommandCode,
+			path:       pathCommandCodeUsage,
+			credsField: "commandcode_api_keys",
+			assign: func(cfg *PluginConfig, creds []Credential) {
+				cfg.CommandCodeCreds = creds
+			},
+			noCreds: "no commandcode",
+			check:   checkCommandCode,
+		},
+		{
+			name:       "opencode",
+			provider:   ProviderOpenCode,
+			path:       pathOpenCodeUsage,
+			credsField: "opencode_api_keys",
+			assign: func(cfg *PluginConfig, creds []Credential) {
+				cfg.OpenCodeCreds = creds
+			},
+			noCreds: "no opencode",
+			check:   checkOpenCode,
+		},
+		{
+			name:       "deepseek",
+			provider:   ProviderDeepSeek,
+			path:       pathDeepSeekUsage,
+			credsField: "deepseek_api_keys",
+			assign: func(cfg *PluginConfig, creds []Credential) {
+				cfg.DeepSeekCreds = creds
+			},
+			noCreds: "no deepseek",
+			check:   checkDeepSeek,
+		},
 	}
 }
 
-// /all matrix: Command Code upstream down + one opencode key succeeds → 200
-// (partial failure); the multi-key opencode payload is inlined.
-func TestHandleManagement_AllUsage_CCUpstreamDown_OpenCodeOneOK(t *testing.T) {
-	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch {
-		case r.URL.Path == "/usage" && r.Header.Get("Authorization") == "Bearer sk-good-AAAA":
-			_, _ = w.Write([]byte(mockOpencodeUsageJSON))
-		case r.URL.Path == "/usage":
-			w.WriteHeader(http.StatusUnauthorized)
-			_, _ = w.Write([]byte(`{"error":"invalid api key"}`))
-		default: // commandcode internal endpoints
-			w.WriteHeader(http.StatusInternalServerError)
-			_, _ = w.Write([]byte(`{"error":"cc exploded"}`))
+func TestHandleManagement_ProviderMatrix(t *testing.T) {
+	mccRestoreGlobals(t)
+	upstream := newFakeProviders(t)
+	SetDefaultHTTPClient(upstream.server.Client())
+
+	for _, tc := range providerMatrixCases() {
+		t.Run(tc.name, func(t *testing.T) {
+			good := []string{tc.name + "-good-0000000001", tc.name + "-good-0000000002"}
+			// Distinct prefix/suffix so the masked key_id cannot collide with a
+			// good key's key_id.
+			bad := []string{tc.name + "-bad-key-zzzzzzz9"}
+
+			t.Run("two good credentials give two cards", func(t *testing.T) {
+				cfg := mccTestConfig(t, upstream.server.URL)
+				tc.assign(cfg, []Credential{{APIKey: good[0], Label: "主号"}, {APIKey: good[1]}})
+
+				status, body := mccCall(t, http.MethodGet, tc.path, nil, nil, cfg)
+				if status != http.StatusOK {
+					t.Fatalf("status = %d, want 200 (body=%s)", status, body)
+				}
+				got := mccProviderAccounts(t, body)
+				if !got.OK {
+					t.Error("ok = false, want true")
+				}
+				if got.Provider != providerLabel(tc.provider) {
+					t.Errorf("provider = %q, want %q", got.Provider, providerLabel(tc.provider))
+				}
+				if len(got.Accounts) != 2 {
+					t.Fatalf("accounts = %d, want 2", len(got.Accounts))
+				}
+				if got.Accounts[0].Label != "主号" {
+					t.Errorf("label override lost: %q", got.Accounts[0].Label)
+				}
+				if got.Accounts[1].Label != MaskAPIKey(good[1]) {
+					t.Errorf("label fallback = %q, want %q", got.Accounts[1].Label, MaskAPIKey(good[1]))
+				}
+				for i, acc := range got.Accounts {
+					if acc.KeyID != MaskAPIKey(good[i]) {
+						t.Errorf("account[%d].key_id = %q, want %q", i, acc.KeyID, MaskAPIKey(good[i]))
+					}
+					if !acc.OK || acc.State != StateOnline {
+						t.Errorf("account[%d] = ok:%v state:%q err:%q", i, acc.OK, acc.State, acc.Error)
+					}
+					if acc.AsOf != got.UpdatedAt {
+						t.Errorf("account[%d].as_of = %q, want %q", i, acc.AsOf, got.UpdatedAt)
+					}
+					if acc.Error != "" {
+						t.Errorf("account[%d].error = %q, want empty", i, acc.Error)
+					}
+					tc.check(t, acc)
+				}
+			})
+
+			t.Run("one bad credential is isolated", func(t *testing.T) {
+				cfg := mccTestConfig(t, upstream.server.URL)
+				tc.assign(cfg, []Credential{{APIKey: good[0]}, {APIKey: good[1]}, {APIKey: bad[0]}})
+
+				status, body := mccCall(t, http.MethodGet, tc.path, nil, nil, cfg)
+				if status != http.StatusOK {
+					t.Fatalf("status = %d, want 200 (body=%s)", status, body)
+				}
+				got := mccProviderAccounts(t, body)
+				if !got.OK || got.Error != "" {
+					t.Errorf("ok = %v, provider error = %q", got.OK, got.Error)
+				}
+				if len(got.Accounts) != 3 {
+					t.Fatalf("accounts = %d, want 3", len(got.Accounts))
+				}
+				for i := 0; i < 2; i++ {
+					if !got.Accounts[i].OK {
+						t.Errorf("account[%d] should stay healthy: %+v", i, got.Accounts[i])
+					}
+				}
+				last := got.Accounts[2]
+				if last.OK {
+					t.Error("bad account reports ok = true")
+				}
+				if last.State != StateError {
+					t.Errorf("bad account state = %q, want %q", last.State, StateError)
+				}
+				if last.StatusCode != http.StatusUnauthorized {
+					t.Errorf("bad account status_code = %d, want 401", last.StatusCode)
+				}
+				if !strings.Contains(last.Error, "401") {
+					t.Errorf("bad account error = %q, want the 401 hint", last.Error)
+				}
+				// The upstream body echoed the raw credential; it must never
+				// reach our response.
+				if strings.Contains(last.Error, "secret-marker") || strings.Contains(string(body), "secret-marker") {
+					t.Error("response echoed the upstream body")
+				}
+				if strings.Contains(string(body), bad[0]) {
+					t.Error("response echoed the raw credential")
+				}
+			})
+
+			t.Run("all credentials bad is 502", func(t *testing.T) {
+				cfg := mccTestConfig(t, upstream.server.URL)
+				tc.assign(cfg, []Credential{{APIKey: bad[0]}})
+
+				status, body := mccCall(t, http.MethodGet, tc.path, nil, nil, cfg)
+				if status != http.StatusBadGateway {
+					t.Fatalf("status = %d, want 502 (body=%s)", status, body)
+				}
+				got := mccProviderAccounts(t, body)
+				if got.OK {
+					t.Error("ok = true, want false")
+				}
+				if got.Error == "" {
+					t.Error("provider error is empty on total failure")
+				}
+				if len(got.Accounts) != 1 {
+					t.Errorf("accounts = %d, want 1", len(got.Accounts))
+				}
+			})
+
+			t.Run("no credentials is 400 with the local prefix", func(t *testing.T) {
+				cfg := mccTestConfig(t, upstream.server.URL)
+
+				status, body := mccCall(t, http.MethodGet, tc.path, nil, nil, cfg)
+				if status != http.StatusBadRequest {
+					t.Fatalf("status = %d, want 400 (body=%s)", status, body)
+				}
+				got := mccProviderAccounts(t, body)
+				if got.OK {
+					t.Error("ok = true, want false")
+				}
+				if !strings.HasPrefix(got.Error, tc.noCreds) {
+					t.Errorf("error = %q, want prefix %q", got.Error, tc.noCreds)
+				}
+				if len(got.Accounts) != 0 {
+					t.Errorf("accounts = %d, want 0", len(got.Accounts))
+				}
+				if !isLocalCredentialError(got.Error) {
+					t.Errorf("isLocalCredentialError(%q) = false", got.Error)
+				}
+			})
+
+			t.Run("post override wins over config", func(t *testing.T) {
+				cfg := mccTestConfig(t, upstream.server.URL)
+				tc.assign(cfg, []Credential{{APIKey: good[0]}})
+
+				status, body := mccCall(t, http.MethodPost, tc.path, mccPostBody(tc.credsField, []string{bad[0]}), nil, cfg)
+				if status != http.StatusBadGateway {
+					t.Fatalf("status = %d, want 502 (body=%s)", status, body)
+				}
+				got := mccProviderAccounts(t, body)
+				if len(got.Accounts) != 1 {
+					t.Fatalf("accounts = %d, want 1", len(got.Accounts))
+				}
+				if got.Accounts[0].KeyID != MaskAPIKey(bad[0]) {
+					t.Errorf("key_id = %q, want the overridden key %q", got.Accounts[0].KeyID, MaskAPIKey(bad[0]))
+				}
+				if got.Accounts[0].KeyID == MaskAPIKey(good[0]) {
+					t.Error("config credential leaked into an overridden request")
+				}
+			})
+
+			t.Run("post scalar legacy field is accepted", func(t *testing.T) {
+				cfg := mccTestConfig(t, upstream.server.URL)
+				field := strings.TrimSuffix(tc.credsField, "s")
+				body, err := json.Marshal(map[string]any{field: good[0]})
+				if err != nil {
+					t.Fatalf("marshal: %v", err)
+				}
+				status, respBody := mccCall(t, http.MethodPost, tc.path, body, nil, cfg)
+				if status != http.StatusOK {
+					t.Fatalf("status = %d, want 200 (body=%s)", status, respBody)
+				}
+				got := mccProviderAccounts(t, respBody)
+				if len(got.Accounts) != 1 || got.Accounts[0].KeyID != MaskAPIKey(good[0]) {
+					t.Errorf("accounts = %+v", got.Accounts)
+				}
+			})
+
+			t.Run("get never accepts credentials from the query string", func(t *testing.T) {
+				cfg := mccTestConfig(t, upstream.server.URL)
+				query := map[string][]string{
+					tc.credsField:                          {good[0]},
+					strings.TrimSuffix(tc.credsField, "s"): {good[0]},
+					"session_token":                        {"query-session-token-value"},
+				}
+				status, body := mccCall(t, http.MethodGet, tc.path, nil, query, cfg)
+				if status != http.StatusBadRequest {
+					t.Fatalf("status = %d, want 400 (body=%s)", status, body)
+				}
+				got := mccProviderAccounts(t, body)
+				if !strings.HasPrefix(got.Error, tc.noCreds) {
+					t.Errorf("error = %q, want the local-missing prefix", got.Error)
+				}
+				if strings.Contains(string(body), "query-session-token-value") || strings.Contains(string(body), good[0]) {
+					t.Error("query-string secret leaked into the response")
+				}
+			})
+		})
+	}
+}
+
+// TestHandleManagement_CommandCodeSessionCookie covers the legacy cookie path:
+// a session token without any API key still produces exactly one card.
+func TestHandleManagement_CommandCodeSessionCookie(t *testing.T) {
+	mccRestoreGlobals(t)
+	upstream := newFakeProviders(t)
+	SetDefaultHTTPClient(upstream.server.Client())
+
+	const token = "cc-cookie-good-session-token"
+	cfg := mccTestConfig(t, upstream.server.URL)
+	cfg.SessionToken = token
+
+	status, body := mccCall(t, http.MethodGet, pathCommandCodeUsage, nil, nil, cfg)
+	if status != http.StatusOK {
+		t.Fatalf("status = %d, want 200 (body=%s)", status, body)
+	}
+	got := mccProviderAccounts(t, body)
+	if !got.OK {
+		t.Fatalf("ok = false: %q", got.Error)
+	}
+	if len(got.Accounts) != 1 {
+		t.Fatalf("accounts = %d, want 1", len(got.Accounts))
+	}
+	acc := got.Accounts[0]
+	if acc.Label != "session token" {
+		t.Errorf("label = %q, want %q", acc.Label, "session token")
+	}
+	if acc.KeyID != MaskAPIKey(token) {
+		t.Errorf("key_id = %q, want %q", acc.KeyID, MaskAPIKey(token))
+	}
+	if !acc.OK || acc.Plan == nil {
+		t.Errorf("account = %+v", acc)
+	}
+
+	calls := upstream.callsFor(ProviderCommandCode)
+	if len(calls) == 0 {
+		t.Fatal("no commandcode upstream call recorded")
+	}
+	if calls[0].path != "/internal/billing/credits" {
+		t.Errorf("first call path = %q, want the cookie endpoint", calls[0].path)
+	}
+	if !strings.Contains(calls[0].cookie, "__Secure-commandcode_prod_.session_token="+token) {
+		t.Errorf("cookie = %q, want the session cookie", calls[0].cookie)
+	}
+
+	// The raw session token must never appear in the response.
+	if strings.Contains(string(body), token) {
+		t.Error("response echoed the raw session token")
+	}
+}
+
+// TestHandleManagement_DeepSeekStateAndRedaction covers the DeepSeek specifics:
+// balance + derived spend from a temp state dir, and a 401 that never echoes
+// the upstream body.
+func TestHandleManagement_DeepSeekStateAndRedaction(t *testing.T) {
+	mccRestoreGlobals(t)
+	upstream := newFakeProviders(t)
+	SetDefaultHTTPClient(upstream.server.Client())
+
+	cfg := mccTestConfig(t, upstream.server.URL)
+	badKey := "ds-bad-00000000401"
+	cfg.DeepSeekCreds = []Credential{{APIKey: "ds-good-00000000001", Label: "官方主号"}, {APIKey: badKey}}
+
+	status, body := mccCall(t, http.MethodGet, pathDeepSeekUsage, nil, nil, cfg)
+	if status != http.StatusOK {
+		t.Fatalf("status = %d, want 200 (body=%s)", status, body)
+	}
+	got := mccProviderAccounts(t, body)
+	if len(got.Accounts) != 2 {
+		t.Fatalf("accounts = %d, want 2", len(got.Accounts))
+	}
+
+	good := got.Accounts[0]
+	if !good.OK || good.State != StateOnline {
+		t.Fatalf("good account = %+v", good)
+	}
+	if good.Balance == nil || good.Spend == nil {
+		t.Fatal("good account is missing balance/spend")
+	}
+	if good.LastSuccess == "" {
+		t.Error("last_success not recorded")
+	}
+
+	// The state dir must actually hold the history file after a success.
+	stateDir := cfg.StateDir
+	if _, err := os.Stat(filepath.Join(stateDir, deepSeekHistoryFileName)); err != nil {
+		t.Errorf("history file not written to the temp state dir: %v", err)
+	}
+
+	bad := got.Accounts[1]
+	if bad.OK || bad.State != StateError || bad.StatusCode != http.StatusUnauthorized {
+		t.Errorf("bad account = %+v", bad)
+	}
+	if bad.Balance != nil || bad.Spend != nil {
+		t.Errorf("failed account fabricated balance/spend: %+v", bad)
+	}
+	if strings.Contains(bad.Error, "secret-marker") || strings.Contains(string(body), "secret-marker") {
+		t.Error("401 echoed the upstream body")
+	}
+	if strings.Contains(string(body), badKey) {
+		t.Error("response echoed the raw key")
+	}
+}
+
+// ---------------------------------------------------------------------------
+// /all (three providers).
+// ---------------------------------------------------------------------------
+
+// allTestConfig wires one credential per provider against the fake upstream.
+func allTestConfig(t *testing.T, upstreamURL string) *PluginConfig {
+	t.Helper()
+	cfg := mccTestConfig(t, upstreamURL)
+	cfg.CommandCodeCreds = []Credential{{APIKey: "cc-good-00000000001", Label: "主号"}, {APIKey: "cc-good-00000000002"}}
+	cfg.OpenCodeCreds = []Credential{{APIKey: "oc-good-00000000001"}}
+	cfg.DeepSeekCreds = []Credential{{APIKey: "ds-good-00000000001", Label: "官方主号"}}
+	return cfg
+}
+
+func TestHandleManagement_AllProviders(t *testing.T) {
+	mccRestoreGlobals(t)
+	upstream := newFakeProviders(t)
+	SetDefaultHTTPClient(upstream.server.Client())
+
+	t.Run("all three providers are present with their accounts", func(t *testing.T) {
+		cfg := allTestConfig(t, upstream.server.URL)
+
+		status, body := mccCall(t, http.MethodGet, pathAllProviders, nil, nil, cfg)
+		if status != http.StatusOK {
+			t.Fatalf("status = %d, want 200 (body=%s)", status, body)
 		}
-	}))
-	defer ts.Close()
+		got := mccAllProviders(t, body)
+		if !got.OK {
+			t.Errorf("ok = false, errors = %+v", got.Errors)
+		}
+		if len(got.Errors) != 0 {
+			t.Errorf("errors = %+v, want none", got.Errors)
+		}
+		wantCounts := map[string]int{
+			ProviderCommandCode: 2,
+			ProviderOpenCode:    1,
+			ProviderDeepSeek:    1,
+		}
+		if len(got.Providers) != len(wantCounts) {
+			t.Fatalf("providers = %d, want %d", len(got.Providers), len(wantCounts))
+		}
+		for provider, wantCount := range wantCounts {
+			entry, ok := got.Providers[provider]
+			if !ok {
+				t.Errorf("provider %q missing from the response", provider)
+				continue
+			}
+			if !entry.OK {
+				t.Errorf("%s: ok = false (%q)", provider, entry.Error)
+			}
+			if entry.Provider != providerLabel(provider) {
+				t.Errorf("%s: label = %q, want %q", provider, entry.Provider, providerLabel(provider))
+			}
+			if len(entry.Accounts) != wantCount {
+				t.Errorf("%s: accounts = %d, want %d", provider, len(entry.Accounts), wantCount)
+			}
+			if entry.UpdatedAt != got.UpdatedAt {
+				t.Errorf("%s: updated_at = %q, want %q", provider, entry.UpdatedAt, got.UpdatedAt)
+			}
+		}
+	})
 
-	SetHostCaller(nil)
-	SetDefaultHTTPClient(ts.Client())
-	defer func() {
-		SetDefaultHTTPClient(&http.Client{Timeout: 15 * time.Second})
-	}()
+	t.Run("one failing provider leaves the others intact", func(t *testing.T) {
+		cfg := allTestConfig(t, upstream.server.URL)
+		cfg.CommandCodeCreds = []Credential{{APIKey: "cc-bad-00000000001"}}
 
-	cfg := &PluginConfig{
-		SessionToken:    "configured-token",
-		APIBase:         ts.URL,
-		OpenCodeCreds:   []Credential{{APIKey: "sk-good-AAAA"}, {APIKey: "sk-bad-BBBB"}},
-		OpenCodeAPIBase: ts.URL,
+		status, body := mccCall(t, http.MethodGet, pathAllProviders, nil, nil, cfg)
+		if status != http.StatusOK {
+			t.Fatalf("status = %d, want 200 (body=%s)", status, body)
+		}
+		got := mccAllProviders(t, body)
+		if !got.OK {
+			t.Error("ok = false, want true (two providers still work)")
+		}
+		if _, ok := got.Errors[ProviderCommandCode]; !ok {
+			t.Errorf("errors = %+v, want a commandcode entry", got.Errors)
+		}
+		if len(got.Errors) != 1 {
+			t.Errorf("errors = %+v, want exactly one entry", got.Errors)
+		}
+		if got.Providers[ProviderCommandCode].OK {
+			t.Error("commandcode reported ok = true")
+		}
+		if got.Providers[ProviderCommandCode].Error == "" {
+			t.Error("commandcode provider error is empty")
+		}
+		if !got.Providers[ProviderOpenCode].OK || len(got.Providers[ProviderOpenCode].Accounts) != 1 {
+			t.Errorf("opencode was damaged: %+v", got.Providers[ProviderOpenCode])
+		}
+		if !got.Providers[ProviderDeepSeek].OK || len(got.Providers[ProviderDeepSeek].Accounts) != 1 {
+			t.Errorf("deepseek was damaged: %+v", got.Providers[ProviderDeepSeek])
+		}
+	})
+
+	t.Run("all providers missing credentials is 400", func(t *testing.T) {
+		cfg := mccTestConfig(t, upstream.server.URL)
+
+		status, body := mccCall(t, http.MethodGet, pathAllProviders, nil, nil, cfg)
+		if status != http.StatusBadRequest {
+			t.Fatalf("status = %d, want 400 (body=%s)", status, body)
+		}
+		got := mccAllProviders(t, body)
+		if got.OK {
+			t.Error("ok = true, want false")
+		}
+		if len(got.Providers) != 3 {
+			t.Errorf("providers = %d, want 3", len(got.Providers))
+		}
+		for provider, entry := range got.Providers {
+			if len(entry.Accounts) != 0 {
+				t.Errorf("%s: accounts = %d, want 0", provider, len(entry.Accounts))
+			}
+		}
+		wantPrefix := map[string]string{
+			ProviderCommandCode: "no commandcode",
+			ProviderOpenCode:    "no opencode",
+			ProviderDeepSeek:    "no deepseek",
+		}
+		if len(got.Errors) != len(wantPrefix) {
+			t.Fatalf("errors = %+v, want %d entries", got.Errors, len(wantPrefix))
+		}
+		for provider, prefix := range wantPrefix {
+			msg, ok := got.Errors[provider]
+			if !ok {
+				t.Errorf("errors is missing %q", provider)
+				continue
+			}
+			if !strings.HasPrefix(msg, prefix) {
+				t.Errorf("errors[%s] = %q, want prefix %q", provider, msg, prefix)
+			}
+		}
+	})
+
+	t.Run("all providers failing upstream is 502", func(t *testing.T) {
+		cfg := mccTestConfig(t, upstream.server.URL)
+		cfg.CommandCodeCreds = []Credential{{APIKey: "cc-bad-00000000001"}}
+		cfg.OpenCodeCreds = []Credential{{APIKey: "oc-bad-00000000001"}}
+		cfg.DeepSeekCreds = []Credential{{APIKey: "ds-bad-00000000001"}}
+
+		status, body := mccCall(t, http.MethodGet, pathAllProviders, nil, nil, cfg)
+		if status != http.StatusBadGateway {
+			t.Fatalf("status = %d, want 502 (body=%s)", status, body)
+		}
+		got := mccAllProviders(t, body)
+		if got.OK {
+			t.Error("ok = true, want false")
+		}
+		want := []string{ProviderCommandCode, ProviderOpenCode, ProviderDeepSeek}
+		if len(got.Errors) != len(want) {
+			t.Fatalf("errors = %+v, want exactly %d entries", got.Errors, len(want))
+		}
+		for _, provider := range want {
+			if _, ok := got.Errors[provider]; !ok {
+				t.Errorf("errors is missing %q", provider)
+			}
+			if got.Providers[provider] == nil || got.Providers[provider].OK {
+				t.Errorf("%s should report ok = false", provider)
+			}
+		}
+		for key := range got.Errors {
+			if key != ProviderCommandCode && key != ProviderOpenCode && key != ProviderDeepSeek {
+				t.Errorf("unexpected errors key %q", key)
+			}
+		}
+	})
+
+	t.Run("post overrides apply to every provider", func(t *testing.T) {
+		cfg := mccTestConfig(t, upstream.server.URL) // empty config
+		body, err := json.Marshal(map[string]any{
+			"commandcode_api_keys": []string{"cc-good-00000000001"},
+			"opencode_api_keys":    []string{"oc-good-00000000001"},
+			"deepseek_api_keys":    []string{"ds-good-00000000001"},
+		})
+		if err != nil {
+			t.Fatalf("marshal: %v", err)
+		}
+
+		status, respBody := mccCall(t, http.MethodPost, pathAllProviders, body, nil, cfg)
+		if status != http.StatusOK {
+			t.Fatalf("status = %d, want 200 (body=%s)", status, respBody)
+		}
+		got := mccAllProviders(t, respBody)
+		for _, provider := range []string{ProviderCommandCode, ProviderOpenCode, ProviderDeepSeek} {
+			if !got.Providers[provider].OK || len(got.Providers[provider].Accounts) != 1 {
+				t.Errorf("%s = %+v", provider, got.Providers[provider])
+			}
+		}
+		if len(got.Errors) != 0 {
+			t.Errorf("errors = %+v, want none", got.Errors)
+		}
+	})
+}
+
+// ---------------------------------------------------------------------------
+// Contract guards (recursive scan of the /all payload).
+// ---------------------------------------------------------------------------
+
+// bannedAggregateKey matches any key that would express a cross-account
+// aggregate. The v0.6.0 contract must not be able to represent one.
+var bannedAggregateKey = regexp.MustCompile(`^(total|subtotal|overall|worst|sum)$`)
+
+// walkJSONTree visits every key/value pair of a decoded JSON document.
+func walkJSONTree(node any, path string, visit func(parentPath, key string, value any)) {
+	switch typed := node.(type) {
+	case map[string]any:
+		for key, child := range typed {
+			visit(path, key, child)
+			walkJSONTree(child, path+"."+key, visit)
+		}
+	case []any:
+		for _, child := range typed {
+			walkJSONTree(child, path+"[]", visit)
+		}
+	}
+}
+
+func TestManagementResponseContract_AllProviders(t *testing.T) {
+	mccRestoreGlobals(t)
+	upstream := newFakeProviders(t)
+	SetDefaultHTTPClient(upstream.server.Client())
+
+	cfg := allTestConfig(t, upstream.server.URL)
+	rawKeys := []string{
+		cfg.CommandCodeCreds[0].APIKey,
+		cfg.CommandCodeCreds[1].APIKey,
+		cfg.OpenCodeCreds[0].APIKey,
+		cfg.DeepSeekCreds[0].APIKey,
+	}
+	sessionToken := "cc-cookie-good-contract-token"
+	cfg.SessionToken = sessionToken
+
+	status, body := mccCall(t, http.MethodGet, pathAllProviders, nil, nil, cfg)
+	if status != http.StatusOK {
+		t.Fatalf("status = %d, want 200 (body=%s)", status, body)
 	}
 
-	req := ManagementRequest{
-		Method: http.MethodGet,
-		Path:   "/v0/management/plugins/commandcode/all",
-	}
-	resp, err := HandleManagement(context.Background(), req, cfg)
-	if err != nil {
-		t.Fatalf("HandleManagement error: %v", err)
-	}
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("StatusCode = %d, want 200 (opencode partial success), body=%s", resp.StatusCode, string(resp.Body))
+	var doc any
+	if err := json.Unmarshal(body, &doc); err != nil {
+		t.Fatalf("decode /all body: %v", err)
 	}
 
-	var all AllUsageResponse
-	if err := json.Unmarshal(resp.Body, &all); err != nil {
-		t.Fatalf("unmarshal body error: %v", err)
-	}
-	if !all.OK {
-		t.Error("expected ok=true (>=1 provider succeeded)")
-	}
-	if _, present := all.Errors["commandcode"]; !present {
-		t.Errorf("expected errors[commandcode], got %v", all.Errors)
-	}
-	if _, present := all.Errors["opencode"]; present {
-		t.Errorf("errors[opencode] must be absent on partial success, got %q", all.Errors["opencode"])
-	}
-	var oc OpenCodeMultiKeyResponse
-	if err := json.Unmarshal(all.OpenCode, &oc); err != nil || !oc.OK {
-		t.Fatalf("opencode payload invalid: err=%v oc=%+v", err, oc)
-	}
-	if len(oc.Keys) != 2 || !oc.Keys[0].OK || oc.Keys[1].OK {
-		t.Errorf("opencode keys = %+v, want [ok, failed]", oc.Keys)
-	}
-	if strings.Contains(string(resp.Body), "sk-good-AAAA") || strings.Contains(string(resp.Body), "sk-bad-BBBB") {
-		t.Errorf("/all response leaks a raw opencode key: %s", string(resp.Body))
-	}
+	t.Run("no aggregate key anywhere in the JSON tree", func(t *testing.T) {
+		whitelisted := 0
+		var offenders []string
+		walkJSONTree(doc, "", func(parentPath, key string, _ any) {
+			if !bannedAggregateKey.MatchString(strings.ToLower(key)) {
+				return
+			}
+			// Frozen-contract exception: DeepSeek's per-currency balance row
+			// carries the upstream "total" amount (BalanceEntry.Total in
+			// types.go, §4.2 of the plan). It is that one currency's balance,
+			// not an aggregate across accounts or currencies.
+			if strings.EqualFold(key, "total") && strings.HasSuffix(parentPath, "balance.entries[]") {
+				whitelisted++
+				return
+			}
+			offenders = append(offenders, parentPath+"."+key)
+		})
+		if len(offenders) > 0 {
+			t.Errorf("aggregate keys found: %v", offenders)
+		}
+		if whitelisted == 0 {
+			t.Error("guard is vacuous: the DeepSeek balance entries were not exercised")
+		}
+	})
+
+	t.Run("no raw credential or session token in the body", func(t *testing.T) {
+		secrets := append([]string{sessionToken}, rawKeys...)
+		for _, secret := range secrets {
+			if secret == "" {
+				continue
+			}
+			pattern := regexp.MustCompile(regexp.QuoteMeta(secret))
+			if loc := pattern.FindIndex(body); loc != nil {
+				t.Errorf("response body leaks %q at offset %d", secret, loc[0])
+			}
+		}
+	})
+
+	t.Run("every account carries the required card fields", func(t *testing.T) {
+		accounts := mccDecodeAccounts(t, body, ProviderCommandCode, ProviderOpenCode, ProviderDeepSeek)
+		total := 0
+		for provider, list := range accounts {
+			if len(list) == 0 {
+				t.Errorf("%s: no accounts decoded", provider)
+			}
+			for i, acc := range list {
+				total++
+				for _, field := range []string{"key_id", "label", "ok", "state", "as_of"} {
+					value, ok := acc[field]
+					if !ok {
+						t.Errorf("%s[%d]: missing %q", provider, i, field)
+						continue
+					}
+					if field == "ok" {
+						if _, isBool := value.(bool); !isBool {
+							t.Errorf("%s[%d].ok = %v, want a bool", provider, i, value)
+						}
+						continue
+					}
+					if str, isStr := value.(string); !isStr || strings.TrimSpace(str) == "" {
+						t.Errorf("%s[%d].%s = %v, want a non-empty string", provider, i, field, value)
+					}
+				}
+			}
+		}
+		if total != 4 {
+			t.Errorf("scanned %d accounts, want 4", total)
+		}
+	})
 }
 
 func TestIsLocalCredentialError(t *testing.T) {
-	local := []string{
-		"session_token is required. Configure ...",
-		"opencode_api_key is required. Configure ...",
-		// v0.4.0 prefix: zero opencode keys configured is a local problem.
-		"no opencode api keys configured. Configure opencode_api_keys (YAML list) ...",
+	tests := []struct {
+		msg  string
+		want bool
+	}{
+		{"session_token is required. Configure ...", true},
+		{"no commandcode api keys configured. ...", true},
+		{"no opencode api keys configured. ...", true},
+		{"no deepseek api keys configured. ...", true},
+		{"all 2 opencode account queries failed: opencode upstream returned 401", false},
+		{"commandcode upstream returned 401: check commandcode_api_key", false},
+		{"", false},
 	}
-	for _, msg := range local {
-		if !isLocalCredentialError(msg) {
-			t.Errorf("isLocalCredentialError(%q) = false, want true", msg)
+	for _, tt := range tests {
+		if got := isLocalCredentialError(tt.msg); got != tt.want {
+			t.Errorf("isLocalCredentialError(%q) = %v, want %v", tt.msg, got, tt.want)
 		}
-	}
-
-	upstream := []string{
-		"opencode upstream returned 401: check opencode_api_key",
-		"opencode upstream request failed: dial tcp: connection refused",
-		"all 2 opencode keys failed",
-		"upstream returned non-200 status",
-		"failed to parse opencode upstream usage: unexpected end of JSON input",
-		"",
-	}
-	for _, msg := range upstream {
-		if isLocalCredentialError(msg) {
-			t.Errorf("isLocalCredentialError(%q) = true, want false", msg)
-		}
-	}
-}
-
-// Unknown path after the new routes still 404s.
-func TestHandleManagement_UnknownPath(t *testing.T) {
-	req := ManagementRequest{
-		Method: http.MethodGet,
-		Path:   "/v0/management/plugins/commandcode/nonsense",
-	}
-	resp, err := HandleManagement(context.Background(), req, nil)
-	if err != nil {
-		t.Fatalf("HandleManagement error: %v", err)
-	}
-	if resp.StatusCode != http.StatusNotFound {
-		t.Fatalf("StatusCode = %d, want 404", resp.StatusCode)
-	}
-}
-
-// ---- v0.5.0: commandcode_api_key → /alpha + Bearer path ----
-
-// mockAlphaCreditsJSON omits opensourceMonthlyCredits, matching the real
-// /alpha/billing/credits payload shape (field difference vs /internal).
-const mockAlphaCreditsJSON = `{"credits":{"monthlyCredits":555},"windowLimits":{"fiveHour":{"used":1,"cap":10}}}`
-
-// newAlphaTestServer: /alpha/billing/credits and /alpha/usage/summary both
-// assert Bearer auth and the absence of a Cookie header; every other path
-// fails the test (regression guard against falling back to /internal).
-func newAlphaTestServer(t *testing.T, wantKey string) *httptest.Server {
-	t.Helper()
-	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if got := r.Header.Get("Authorization"); got != "Bearer "+wantKey {
-			t.Errorf("upstream Authorization = %q, want Bearer %s", got, wantKey)
-		}
-		if got := r.Header.Get("Cookie"); got != "" {
-			t.Errorf("upstream Cookie = %q, want none on the /alpha path", got)
-		}
-		switch r.URL.Path {
-		case "/alpha/billing/credits":
-			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(mockAlphaCreditsJSON))
-		case "/alpha/usage/summary":
-			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"totalMonthlyCredits": 40}`))
-		default:
-			t.Errorf("unexpected upstream request: %s %s (internal path must not be hit when commandcode_api_key is set)", r.Method, r.URL.Path)
-			http.NotFound(w, r)
-		}
-	}))
-}
-
-// GET /usage with commandcode_api_key configured → both upstream calls hit
-// /alpha/* with Bearer auth and no Cookie; response parses with the alpha
-// payload (total = monthly when opensource field is absent) and the monthly
-// window is derived from the /alpha summary.
-func TestHandleManagement_GetUsage_AlphaKey(t *testing.T) {
-	ts := newAlphaTestServer(t, "user_cfg-key")
-	defer ts.Close()
-
-	SetHostCaller(nil)
-	SetDefaultHTTPClient(ts.Client())
-	defer func() {
-		SetDefaultHTTPClient(&http.Client{Timeout: 15 * time.Second})
-	}()
-
-	cfg := &PluginConfig{
-		CommandCodeAPIKey: "user_cfg-key",
-		APIBase:           ts.URL,
-	}
-	req := ManagementRequest{
-		Method: http.MethodGet,
-		Path:   "/v0/management/plugins/commandcode/usage",
-	}
-	resp, err := HandleManagement(context.Background(), req, cfg)
-	if err != nil {
-		t.Fatalf("HandleManagement error: %v", err)
-	}
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("StatusCode = %d, want 200, body=%s", resp.StatusCode, string(resp.Body))
-	}
-
-	var usage FormattedUsageResponse
-	if err := json.Unmarshal(resp.Body, &usage); err != nil {
-		t.Fatalf("unmarshal body error: %v", err)
-	}
-	if !usage.OK {
-		t.Fatal("expected OK=true")
-	}
-	if usage.Credits.MonthlyCredits != 555 || usage.Credits.TotalCredits != 555 {
-		t.Errorf("credits = %+v, want monthly=555 total=555 (opensource absent in alpha payload)", usage.Credits)
-	}
-}
-
-// POST /usage: body commandcode_api_key overrides the configured key (the
-// config key gets a 401 from the mock, so a 200 proves the body key won).
-func TestHandleManagement_PostUsage_AlphaKeyBodyOverridesConfig(t *testing.T) {
-	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.Header.Get("Authorization") {
-		case "Bearer user_body-key":
-			switch r.URL.Path {
-			case "/alpha/billing/credits":
-				_, _ = w.Write([]byte(mockAlphaCreditsJSON))
-			case "/alpha/usage/summary":
-				_, _ = w.Write([]byte(`{"totalMonthlyCredits": 40}`))
-			default:
-				t.Errorf("unexpected path: %s", r.URL.Path)
-				http.NotFound(w, r)
-			}
-		default:
-			t.Errorf("upstream got Authorization %q — config key must lose to the POST body key", r.Header.Get("Authorization"))
-			w.WriteHeader(http.StatusUnauthorized)
-		}
-	}))
-	defer ts.Close()
-
-	SetHostCaller(nil)
-	SetDefaultHTTPClient(ts.Client())
-	defer func() {
-		SetDefaultHTTPClient(&http.Client{Timeout: 15 * time.Second})
-	}()
-
-	reqBody, _ := json.Marshal(map[string]string{
-		"commandcode_api_key": "user_body-key",
-		"api_base":            ts.URL,
-	})
-	req := ManagementRequest{
-		Method: http.MethodPost,
-		Path:   "/plugins/commandcode/usage",
-		Body:   reqBody,
-	}
-	cfg := &PluginConfig{CommandCodeAPIKey: "user_cfg-must-lose", APIBase: ts.URL}
-	resp, err := HandleManagement(context.Background(), req, cfg)
-	if err != nil {
-		t.Fatalf("HandleManagement error: %v", err)
-	}
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("StatusCode = %d, want 200 (body key overrides config), body=%s", resp.StatusCode, string(resp.Body))
-	}
-	var usage FormattedUsageResponse
-	if err := json.Unmarshal(resp.Body, &usage); err != nil || !usage.OK {
-		t.Errorf("unexpected response: err=%v usage=%+v", err, usage)
-	}
-}
-
-// Regression: without commandcode_api_key the legacy /internal + Cookie path
-// is preserved; the /alpha endpoints must never be requested.
-func TestHandleManagement_Usage_FallbackToInternalCookie(t *testing.T) {
-	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if strings.HasPrefix(r.URL.Path, "/alpha/") {
-			t.Errorf("unexpected /alpha request %s — must stay on /internal without commandcode_api_key", r.URL.Path)
-		}
-		switch r.URL.Path {
-		case "/internal/billing/credits":
-			if !strings.Contains(r.Header.Get("Cookie"), "legacy-cookie-token") {
-				t.Errorf("Cookie = %q, want the session token cookie", r.Header.Get("Cookie"))
-			}
-			_, _ = w.Write([]byte(`{"credits":{"monthlyCredits": 321},"windowLimits":{"fiveHour":{"used":1,"cap":10}}}`))
-		case "/internal/usage/summary":
-			_, _ = w.Write([]byte(`{"totalMonthlyCredits": 11}`))
-		default:
-			t.Errorf("unexpected path: %s", r.URL.Path)
-			http.NotFound(w, r)
-		}
-	}))
-	defer ts.Close()
-
-	SetHostCaller(nil)
-	SetDefaultHTTPClient(ts.Client())
-	defer func() {
-		SetDefaultHTTPClient(&http.Client{Timeout: 15 * time.Second})
-	}()
-
-	cfg := &PluginConfig{SessionToken: "legacy-cookie-token", APIBase: ts.URL}
-
-	t.Run("GET falls back to internal", func(t *testing.T) {
-		req := ManagementRequest{Method: http.MethodGet, Path: "/plugins/commandcode/usage"}
-		resp, err := HandleManagement(context.Background(), req, cfg)
-		if err != nil {
-			t.Fatalf("HandleManagement error: %v", err)
-		}
-		if resp.StatusCode != http.StatusOK {
-			t.Fatalf("StatusCode = %d, want 200, body=%s", resp.StatusCode, string(resp.Body))
-		}
-	})
-
-	t.Run("POST falls back to internal", func(t *testing.T) {
-		reqBody, _ := json.Marshal(map[string]string{"session_token": "legacy-cookie-token", "api_base": ts.URL})
-		req := ManagementRequest{Method: http.MethodPost, Path: "/plugins/commandcode/usage", Body: reqBody}
-		resp, err := HandleManagement(context.Background(), req, &PluginConfig{})
-		if err != nil {
-			t.Fatalf("HandleManagement error: %v", err)
-		}
-		if resp.StatusCode != http.StatusOK {
-			t.Fatalf("StatusCode = %d, want 200, body=%s", resp.StatusCode, string(resp.Body))
-		}
-	})
-}
-
-// GET must NOT honor a commandcode_api_key query parameter (same
-// secrets-out-of-URLs policy as the OpenCode handler): the config's
-// session_token path is used and the query-provided key is ignored.
-func TestHandleManagement_GetUsage_NoQueryKeyOverride(t *testing.T) {
-	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/alpha/billing/credits" || r.URL.Path == "/alpha/usage/summary" {
-			t.Errorf("unexpected /alpha request %s — query override of commandcode_api_key is not supported", r.URL.Path)
-		}
-		if r.URL.Path != "/internal/billing/credits" {
-			return
-		}
-		if r.Header.Get("Cookie") == "" {
-			t.Errorf("Cookie = %q, want the configured session token cookie", r.Header.Get("Cookie"))
-		}
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"credits":{"monthlyCredits": 77},"windowLimits":{"fiveHour":{"used":1,"cap":10}}}`))
-	}))
-	defer ts.Close()
-
-	SetHostCaller(nil)
-	SetDefaultHTTPClient(ts.Client())
-	defer func() {
-		SetDefaultHTTPClient(&http.Client{Timeout: 15 * time.Second})
-	}()
-
-	cfg := &PluginConfig{SessionToken: "configured-cookie-token", APIBase: ts.URL}
-	req := ManagementRequest{
-		Method: http.MethodGet,
-		Path:   "/v0/management/plugins/commandcode/usage",
-		Query: map[string][]string{
-			"commandcode_api_key": {"user_query-must-be-ignored"},
-		},
-	}
-	resp, err := HandleManagement(context.Background(), req, cfg)
-	if err != nil {
-		t.Fatalf("HandleManagement error: %v", err)
-	}
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("StatusCode = %d, want 200, body=%s", resp.StatusCode, string(resp.Body))
-	}
-}
-
-// Alpha upstream non-200 → statusCode passed through, message points at
-// commandcode_api_key, and the upstream body is NOT echoed (unlike the
-// internal path).
-func TestHandleManagement_Usage_AlphaUpstreamNon200(t *testing.T) {
-	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusUnauthorized)
-		_, _ = w.Write([]byte(`{"error":"upstream secret detail xyzzy"}`))
-	}))
-	defer ts.Close()
-
-	SetHostCaller(nil)
-	SetDefaultHTTPClient(ts.Client())
-	defer func() {
-		SetDefaultHTTPClient(&http.Client{Timeout: 15 * time.Second})
-	}()
-
-	cfg := &PluginConfig{CommandCodeAPIKey: "user_bad-key", APIBase: ts.URL}
-	resp, err := HandleManagement(context.Background(), ManagementRequest{
-		Method: http.MethodGet,
-		Path:   "/plugins/commandcode/usage",
-	}, cfg)
-	if err != nil {
-		t.Fatalf("HandleManagement error: %v", err)
-	}
-	if resp.StatusCode != http.StatusUnauthorized {
-		t.Fatalf("StatusCode = %d, want 401 (upstream status passed through)", resp.StatusCode)
-	}
-
-	var errResp struct {
-		OK         bool   `json:"ok"`
-		StatusCode int    `json:"status_code"`
-		Error      string `json:"error"`
-		Body       string `json:"body"`
-	}
-	if err := json.Unmarshal(resp.Body, &errResp); err != nil {
-		t.Fatalf("unmarshal error body: %v", err)
-	}
-	if errResp.OK || errResp.StatusCode != http.StatusUnauthorized {
-		t.Errorf("error payload = %+v, want ok=false status_code=401", errResp)
-	}
-	if !strings.Contains(errResp.Error, "commandcode upstream returned 401: check commandcode_api_key") {
-		t.Errorf("error = %q, want the commandcode_api_key hint message", errResp.Error)
-	}
-	if strings.Contains(string(resp.Body), "upstream secret detail") {
-		t.Errorf("alpha branch must not echo the upstream body, got: %s", string(resp.Body))
-	}
-}
-
-// Neither credential → 400 with the preserved "session_token is required"
-// prefix (isLocalCredentialError in /all depends on it).
-func TestHandleManagement_Usage_NoCredentialsStillSessionTokenMessage(t *testing.T) {
-	SetHostCaller(nil)
-	SetDefaultHTTPClient(&http.Client{Timeout: 15 * time.Second})
-	defer func() {
-		SetDefaultHTTPClient(&http.Client{Timeout: 15 * time.Second})
-	}()
-
-	resp, err := HandleManagement(context.Background(), ManagementRequest{
-		Method: http.MethodGet,
-		Path:   "/plugins/commandcode/usage",
-	}, &PluginConfig{})
-	if err != nil {
-		t.Fatalf("HandleManagement error: %v", err)
-	}
-	if resp.StatusCode != http.StatusBadRequest {
-		t.Fatalf("StatusCode = %d, want 400, body=%s", resp.StatusCode, string(resp.Body))
-	}
-	if msg := extractErrorResponseMessage(resp.Body); !strings.HasPrefix(msg, "session_token is required") {
-		t.Errorf("error = %q, want the preserved 'session_token is required' prefix", msg)
-	}
-}
-
-// /all: POST body commandcode_api_key overrides the configured session_token
-// (and config key) — the Command Code provider goes through /alpha + Bearer.
-func TestHandleManagement_AllUsage_CommandCodeAPIKeyOverride(t *testing.T) {
-	ts := newAlphaTestServer(t, "user_all-key")
-	defer ts.Close()
-
-	SetHostCaller(nil)
-	SetDefaultHTTPClient(ts.Client())
-	defer func() {
-		SetDefaultHTTPClient(&http.Client{Timeout: 15 * time.Second})
-	}()
-
-	cfg := &PluginConfig{
-		SessionToken: "cfg-token-must-lose",
-		APIBase:      ts.URL,
-	}
-
-	reqBody, _ := json.Marshal(map[string]string{"commandcode_api_key": "user_all-key"})
-	req := ManagementRequest{
-		Method: http.MethodPost,
-		Path:   "/plugins/commandcode/all",
-		Body:   reqBody,
-	}
-	resp, err := HandleManagement(context.Background(), req, cfg)
-	if err != nil {
-		t.Fatalf("HandleManagement error: %v", err)
-	}
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("StatusCode = %d, want 200 (commandcode succeeded via /alpha), body=%s", resp.StatusCode, string(resp.Body))
-	}
-
-	var all AllUsageResponse
-	if err := json.Unmarshal(resp.Body, &all); err != nil {
-		t.Fatalf("unmarshal error: %v", err)
-	}
-	if !all.OK {
-		t.Error("expected ok=true")
-	}
-	var ccUsage FormattedUsageResponse
-	if err := json.Unmarshal(all.CommandCode, &ccUsage); err != nil || !ccUsage.OK {
-		t.Errorf("commandcode payload invalid: err=%v usage=%+v", err, ccUsage)
-	}
-	if ccUsage.Credits.TotalCredits != 555 {
-		t.Errorf("commandcode total_credits = %v, want 555 (alpha payload)", ccUsage.Credits.TotalCredits)
-	}
-	// OpenCode key missing → local-credential error for that provider only.
-	if _, present := all.Errors["opencode"]; !present {
-		t.Errorf("expected errors[opencode], got %v", all.Errors)
 	}
 }

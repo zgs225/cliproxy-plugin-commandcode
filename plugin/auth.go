@@ -34,4 +34,3 @@ func FormatSessionCookie(token string) string {
 	}
 	return "__Secure-commandcode_prod_.session_token=" + clean
 }
-

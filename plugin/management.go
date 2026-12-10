@@ -9,57 +9,63 @@ import (
 	"time"
 )
 
+// Management API paths (v0.6.0). Every path is registered for GET and POST.
+const (
+	pathCommandCodeUsage = "/plugins/commandcode/usage"
+	pathOpenCodeUsage    = "/plugins/commandcode/opencode/usage"
+	pathDeepSeekUsage    = "/plugins/commandcode/deepseek/usage"
+	pathAllProviders     = "/plugins/commandcode/all"
+)
+
+// quotaResourceDescription is the menu description of the browser page.
+const quotaResourceDescription = "Command Code + OpenCode Go + DeepSeek 官方 用量与限额卡片"
+
 // RegisterManagement handles management.register method.
+//
+// v0.6.0 is a breaking change versus v0.5.0: every provider endpoint returns
+// one independent Account per configured credential (ProviderAccounts) and
+// /all returns AllProvidersResponse. There is no aggregate payload left.
 func RegisterManagement() (ManagementRegistrationResponse, error) {
+	route := func(method, path, description string) ManagementRoute {
+		return ManagementRoute{Method: method, Path: path, Description: description}
+	}
+
 	return ManagementRegistrationResponse{
 		Routes: []ManagementRoute{
-			{
-				Method:      http.MethodGet,
-				Path:        "/plugins/commandcode/usage",
-				Description: "Query Command Code credits and window limits usage",
-			},
-			{
-				Method:      http.MethodPost,
-				Path:        "/plugins/commandcode/usage",
-				Description: "Query Command Code credits and window limits usage with custom session_token",
-			},
-			{
-				Method:      http.MethodGet,
-				Path:        "/plugins/commandcode/opencode/usage",
-				Description: "Query OpenCode Go usage windows (rolling/weekly/monthly)",
-			},
-			{
-				Method:      http.MethodPost,
-				Path:        "/plugins/commandcode/opencode/usage",
-				Description: "Query OpenCode Go usage windows with custom opencode_api_key",
-			},
-			{
-				Method:      http.MethodGet,
-				Path:        "/plugins/commandcode/all",
-				Description: "Query both Command Code and OpenCode Go usage (aggregated, partial failures reported in errors map)",
-			},
-			{
-				Method:      http.MethodPost,
-				Path:        "/plugins/commandcode/all",
-				Description: "Query both providers with custom credentials in request body",
-			},
+			route(http.MethodGet, pathCommandCodeUsage,
+				"Query Command Code usage as one independent account card per configured credential"),
+			route(http.MethodPost, pathCommandCodeUsage,
+				"Query Command Code usage with per-request commandcode_api_keys / commandcode_api_key / session_token overrides"),
+			route(http.MethodGet, pathOpenCodeUsage,
+				"Query OpenCode Go usage windows as one independent account card per configured key"),
+			route(http.MethodPost, pathOpenCodeUsage,
+				"Query OpenCode Go usage with per-request opencode_api_keys / opencode_api_key overrides"),
+			route(http.MethodGet, pathDeepSeekUsage,
+				"Query DeepSeek official balance and derived spend as one independent account card per configured key"),
+			route(http.MethodPost, pathDeepSeekUsage,
+				"Query DeepSeek official balance with per-request deepseek_api_keys / deepseek_api_key overrides"),
+			route(http.MethodGet, pathAllProviders,
+				"Query Command Code, OpenCode Go and DeepSeek as independent per-credential account cards (failures isolated per provider)"),
+			route(http.MethodPost, pathAllProviders,
+				"Query all three providers with per-request credential overrides in the request body"),
 		},
 		Resources: []ResourceRoute{
 			{
 				Path:        "/quota",
 				Menu:        "用量配额",
-				Description: "Command Code + OpenCode Go 用量与限额卡片",
+				Description: quotaResourceDescription,
 			},
 		},
 	}, nil
 }
 
-// HandleManagement processes management.handle requests for API routes and resource pages.
+// HandleManagement processes management.handle requests for API routes and
+// resource pages.
 func HandleManagement(ctx context.Context, req ManagementRequest, cfg *PluginConfig) (ManagementResponse, error) {
 	method := strings.ToUpper(strings.TrimSpace(req.Method))
 	path := strings.TrimSpace(req.Path)
 
-	// 1. Serve Quota Resource Page
+	// 1. Quota resource page.
 	if method == http.MethodGet && (strings.HasSuffix(path, "/quota") || strings.HasSuffix(path, "/quota/")) {
 		return ManagementResponse{
 			StatusCode: http.StatusOK,
@@ -70,473 +76,381 @@ func HandleManagement(ctx context.Context, req ManagementRequest, cfg *PluginCon
 		}, nil
 	}
 
-	// 2. OpenCode Go usage API — MUST be matched before the generic /usage
-	// suffix match below, otherwise "/plugins/commandcode/opencode/usage"
+	// 2. API routes. The order below is load-bearing: the per-provider
+	// sub-paths must be matched before the generic Command Code /usage branch,
+	// otherwise "/plugins/commandcode/opencode/usage" (and the DeepSeek one)
 	// would be swallowed by the Command Code handler.
-	if strings.HasSuffix(path, "/plugins/commandcode/opencode/usage") {
-		switch method {
-		case http.MethodGet, http.MethodPost:
-			return handleOpenCodeUsage(ctx, req, cfg)
-		default:
-			return ManagementResponse{
-				StatusCode: http.StatusMethodNotAllowed,
-				Headers: map[string][]string{
-					"Content-Type": {"application/json"},
-				},
-				Body: []byte(`{"ok":false,"error":"method not allowed"}`),
-			}, nil
+	provider := ""
+	switch {
+	case strings.HasSuffix(path, pathDeepSeekUsage):
+		provider = ProviderDeepSeek
+	case strings.HasSuffix(path, pathOpenCodeUsage):
+		provider = ProviderOpenCode
+	case strings.HasSuffix(path, pathAllProviders):
+		if method != http.MethodGet && method != http.MethodPost {
+			return methodNotAllowedResponse(), nil
 		}
+		return handleAllProviders(ctx, req, cfg)
+	case strings.HasSuffix(path, pathCommandCodeUsage):
+		provider = ProviderCommandCode
+	default:
+		return jsonManagementResponse(http.StatusNotFound, map[string]any{
+			"ok":    false,
+			"error": "not found",
+		})
 	}
 
-	// 3. Aggregated usage API (both providers) — does not end with "/usage",
-	// but registered before the generic match for clarity and future safety.
-	if strings.HasSuffix(path, "/plugins/commandcode/all") {
-		switch method {
-		case http.MethodGet, http.MethodPost:
-			return handleAllUsage(ctx, req, cfg)
-		default:
-			return ManagementResponse{
-				StatusCode: http.StatusMethodNotAllowed,
-				Headers: map[string][]string{
-					"Content-Type": {"application/json"},
-				},
-				Body: []byte(`{"ok":false,"error":"method not allowed"}`),
-			}, nil
-		}
+	if method != http.MethodGet && method != http.MethodPost {
+		return methodNotAllowedResponse(), nil
 	}
-
-	// 4. Command Code usage API (GET / POST) — generic suffix match kept as-is.
-	if strings.HasSuffix(path, "/plugins/commandcode/usage") || strings.HasSuffix(path, "/usage") {
-		switch method {
-		case http.MethodGet:
-			return handleGetUsage(ctx, req, cfg)
-		case http.MethodPost:
-			return handlePostUsage(ctx, req, cfg)
-		default:
-			return ManagementResponse{
-				StatusCode: http.StatusMethodNotAllowed,
-				Headers: map[string][]string{
-					"Content-Type": {"application/json"},
-				},
-				Body: []byte(`{"ok":false,"error":"method not allowed"}`),
-			}, nil
-		}
-	}
-
-	// Unknown path
-	return ManagementResponse{
-		StatusCode: http.StatusNotFound,
-		Headers: map[string][]string{
-			"Content-Type": {"application/json"},
-		},
-		Body: []byte(`{"ok":false,"error":"not found"}`),
-	}, nil
+	return handleProviderUsage(ctx, provider, req, cfg)
 }
 
-func handleGetUsage(ctx context.Context, req ManagementRequest, cfg *PluginConfig) (ManagementResponse, error) {
-	sessionToken := ""
-	apiBase := ""
+// ---------------------------------------------------------------------------
+// Per-request credential overrides.
+// ---------------------------------------------------------------------------
 
-	// Check query params
-	if len(req.Query) > 0 {
-		if tokens, ok := req.Query["session_token"]; ok && len(tokens) > 0 {
-			sessionToken = tokens[0]
-		} else if tokens, ok := req.Query["token"]; ok && len(tokens) > 0 {
-			sessionToken = tokens[0]
-		}
-		if bases, ok := req.Query["api_base"]; ok && len(bases) > 0 {
-			apiBase = bases[0]
-		}
-	}
-
-	// Fallback to plugin config
-	if sessionToken == "" && cfg != nil {
-		sessionToken = cfg.GetSessionToken()
-	}
-	if apiBase == "" && cfg != nil {
-		apiBase = cfg.GetAPIBase()
-	}
-
-	// commandcode_api_key is NOT overridable via query parameters (same
-	// secrets-out-of-URLs policy as the OpenCode handler): the plugin
-	// config is the only credential source on GET.
-	apiKey := ""
-	if cfg != nil {
-		apiKey = cfg.GetCommandCodeAPIKey()
-	}
-
-	return executeUsageQuery(ctx, apiBase, apiKey, sessionToken, req.HostCallbackID)
+// usageOverride carries the credentials supplied in a POST body. Overrides are
+// strictly per request: nothing here is ever written back into the plugin
+// config, and GET requests never read credentials from the query string (so a
+// key can never leak into an access log or browser history).
+type usageOverride struct {
+	commandCodeKeys []Credential
+	openCodeKeys    []Credential
+	deepSeekKeys    []Credential
+	sessionToken    string
 }
 
-func handlePostUsage(ctx context.Context, req ManagementRequest, cfg *PluginConfig) (ManagementResponse, error) {
+// parseUsageOverride extracts the POST body overrides. A malformed field is
+// ignored (best effort, same tolerance as v0.5.0) instead of rejecting the
+// request, so one bad field cannot take out the whole refresh.
+func parseUsageOverride(req ManagementRequest) usageOverride {
+	var ov usageOverride
+	if !strings.EqualFold(strings.TrimSpace(req.Method), http.MethodPost) || len(req.Body) == 0 {
+		return ov
+	}
+
 	var body struct {
-		SessionToken      string `json:"session_token"`
-		Token             string `json:"token"`
-		APIBase           string `json:"api_base"`
-		CommandCodeAPIKey string `json:"commandcode_api_key"`
+		CommandCodeAPIKeys json.RawMessage `json:"commandcode_api_keys"`
+		CommandCodeAPIKey  string          `json:"commandcode_api_key"`
+		OpenCodeAPIKeys    json.RawMessage `json:"opencode_api_keys"`
+		OpenCodeAPIKey     string          `json:"opencode_api_key"`
+		DeepSeekAPIKeys    json.RawMessage `json:"deepseek_api_keys"`
+		DeepSeekAPIKey     string          `json:"deepseek_api_key"`
+		SessionToken       string          `json:"session_token"`
+		Token              string          `json:"token"`
+	}
+	// encoding/json fills every field it can before reporting a type error, so
+	// deliberately ignore the error here.
+	_ = json.Unmarshal(req.Body, &body)
+
+	ov.commandCodeKeys = credentialOverrides(body.CommandCodeAPIKeys, body.CommandCodeAPIKey)
+	ov.openCodeKeys = credentialOverrides(body.OpenCodeAPIKeys, body.OpenCodeAPIKey)
+	ov.deepSeekKeys = credentialOverrides(body.DeepSeekAPIKeys, body.DeepSeekAPIKey)
+	ov.sessionToken = strings.TrimSpace(body.SessionToken)
+	if ov.sessionToken == "" {
+		ov.sessionToken = strings.TrimSpace(body.Token)
+	}
+	return ov
+}
+
+// credentialOverrides prefers the list form over the legacy scalar form.
+func credentialOverrides(raw json.RawMessage, scalar string) []Credential {
+	creds := decodeJSONCredentials(raw)
+	if len(creds) == 0 {
+		if key := strings.TrimSpace(scalar); key != "" {
+			creds = []Credential{{APIKey: key}}
+		}
+	}
+	return creds
+}
+
+// decodeJSONCredentials accepts the same shapes as CredentialList's YAML form —
+// a bare string, an array of strings, or an array of {api_key|key, label}
+// objects — so the page can post whatever the operator pasted.
+func decodeJSONCredentials(raw json.RawMessage) []Credential {
+	if len(raw) == 0 {
+		return nil
 	}
 
-	if len(req.Body) > 0 {
-		_ = json.Unmarshal(req.Body, &body)
+	var items []json.RawMessage
+	if err := json.Unmarshal(raw, &items); err != nil {
+		var single string
+		if json.Unmarshal(raw, &single) != nil {
+			return nil
+		}
+		items = []json.RawMessage{raw}
 	}
 
-	sessionToken := body.SessionToken
-	if sessionToken == "" {
-		sessionToken = body.Token
-	}
-	apiBase := body.APIBase
-	apiKey := body.CommandCodeAPIKey
+	out := make([]Credential, 0, len(items))
+	for _, item := range items {
+		var key string
+		if err := json.Unmarshal(item, &key); err == nil {
+			if key = strings.TrimSpace(key); key != "" {
+				out = append(out, Credential{APIKey: key})
+			}
+			continue
+		}
 
-	// Fallback to plugin config if body didn't specify
+		var obj struct {
+			APIKey string `json:"api_key"`
+			Key    string `json:"key"`
+			Label  string `json:"label"`
+		}
+		if err := json.Unmarshal(item, &obj); err != nil {
+			continue
+		}
+		obj.APIKey = strings.TrimSpace(obj.APIKey)
+		if obj.APIKey == "" {
+			obj.APIKey = strings.TrimSpace(obj.Key)
+		}
+		if obj.APIKey == "" {
+			continue
+		}
+		out = append(out, Credential{APIKey: obj.APIKey, Label: strings.TrimSpace(obj.Label)})
+	}
+	return out
+}
+
+// normalizeCredentials trims keys, drops empties and de-dups (first wins)
+// while preserving order. Labels are only trimmed.
+func normalizeCredentials(in []Credential) []Credential {
+	out := make([]Credential, 0, len(in))
+	seen := make(map[string]bool, len(in))
+	for _, cred := range in {
+		key := strings.TrimSpace(cred.APIKey)
+		if key == "" || seen[key] {
+			continue
+		}
+		seen[key] = true
+		out = append(out, Credential{APIKey: key, Label: strings.TrimSpace(cred.Label)})
+	}
+	return out
+}
+
+// ---------------------------------------------------------------------------
+// Providers.
+// ---------------------------------------------------------------------------
+
+// providerLabel maps the map/tab key to the ProviderAccounts.Provider label.
+func providerLabel(provider string) string {
+	switch provider {
+	case ProviderOpenCode:
+		return ProviderLabelOpenCode
+	case ProviderDeepSeek:
+		return ProviderLabelDeepSeek
+	default:
+		return ProviderLabelCommandCode
+	}
+}
+
+// providerAPIBase resolves the upstream base URL for a provider, tolerating a
+// nil config (routes can be hit before plugin.register).
+func providerAPIBase(provider string, cfg *PluginConfig) string {
+	if cfg == nil {
+		switch provider {
+		case ProviderOpenCode:
+			return DefaultOpenCodeAPIBase
+		case ProviderDeepSeek:
+			return DefaultDeepSeekAPIBase
+		default:
+			return DefaultAPIBase
+		}
+	}
+	switch provider {
+	case ProviderOpenCode:
+		return cfg.GetOpenCodeAPIBase()
+	case ProviderDeepSeek:
+		return cfg.GetDeepSeekAPIBase()
+	default:
+		return cfg.GetAPIBase()
+	}
+}
+
+// providerNoCredsMessage is the local-missing-credential error. The prefixes
+// are matched by isLocalCredentialError and drive the 400-vs-502 split.
+func providerNoCredsMessage(provider string) string {
+	switch provider {
+	case ProviderOpenCode:
+		return "no opencode api keys configured. Configure opencode_api_keys (YAML list) or opencode_api_key in the plugin config, or pass opencode_api_keys in the POST body"
+	case ProviderDeepSeek:
+		return "no deepseek api keys configured. Configure deepseek_api_keys (YAML list) or deepseek_api_key in the plugin config, or pass deepseek_api_keys in the POST body"
+	default:
+		return "no commandcode api keys configured. Configure commandcode_api_keys (YAML list), commandcode_api_key or session_token in the plugin config, or pass commandcode_api_keys / session_token in the POST body"
+	}
+}
+
+// resolveProviderCredentials resolves one provider's credentials: POST body
+// override first, plugin config second (list > scalar via the config getters).
+func resolveProviderCredentials(provider string, ov usageOverride, cfg *PluginConfig) ([]Credential, string) {
+	sessionToken := ov.sessionToken
 	if sessionToken == "" && cfg != nil {
 		sessionToken = cfg.GetSessionToken()
 	}
-	if apiBase == "" && cfg != nil {
-		apiBase = cfg.GetAPIBase()
-	}
-	if apiKey == "" && cfg != nil {
-		apiKey = cfg.GetCommandCodeAPIKey()
-	}
 
-	return executeUsageQuery(ctx, apiBase, apiKey, sessionToken, req.HostCallbackID)
+	var creds []Credential
+	switch provider {
+	case ProviderOpenCode:
+		creds = ov.openCodeKeys
+		if len(creds) == 0 && cfg != nil {
+			creds = cfg.GetOpenCodeCreds()
+		}
+	case ProviderDeepSeek:
+		creds = ov.deepSeekKeys
+		if len(creds) == 0 && cfg != nil {
+			creds = cfg.GetDeepSeekCreds()
+		}
+	default:
+		creds = ov.commandCodeKeys
+		if len(creds) == 0 && cfg != nil {
+			creds = cfg.GetCommandCodeCreds()
+		}
+	}
+	return normalizeCredentials(creds), sessionToken
 }
 
-func executeUsageQuery(ctx context.Context, apiBase, apiKey, sessionToken, hostCallbackID string) (ManagementResponse, error) {
-	apiKey = strings.TrimSpace(apiKey)
-
-	// Credential priority: commandcode_api_key non-empty → /alpha + Bearer
-	// (Provider API key, no cookie); otherwise session_token → /internal
-	// + Cookie (legacy fallback). Neither present → 400 with the
-	// "session_token is required" prefix (isLocalCredentialError in the
-	// /all aggregate depends on this message).
-	if strings.TrimSpace(sessionToken) == "" && apiKey == "" {
-		resBytes, _ := json.Marshal(map[string]any{
-			"ok":    false,
-			"error": "session_token is required. Configure session_token in plugin config, provide a credential file, or pass session_token in request",
-		})
-		return ManagementResponse{
-			StatusCode: http.StatusBadRequest,
-			Headers: map[string][]string{
-				"Content-Type": {"application/json"},
-			},
-			Body: resBytes,
-		}, nil
-	}
-
-	var raw []byte
-	var statusCode int
-	var errFetch error
-	if apiKey != "" {
-		raw, statusCode, errFetch = FetchCommandCodeCreditsAlphaRaw(ctx, apiBase, apiKey, hostCallbackID)
-	} else {
-		raw, statusCode, errFetch = FetchCreditsRaw(ctx, apiBase, sessionToken, hostCallbackID)
-	}
-	if errFetch != nil {
-		resBytes, _ := json.Marshal(map[string]any{
-			"ok":          false,
-			"status_code": statusCode,
-			"error":       errFetch.Error(),
-		})
-		if statusCode == 0 || statusCode == http.StatusOK {
-			statusCode = http.StatusBadGateway
-		}
-		return ManagementResponse{
-			StatusCode: statusCode,
-			Headers: map[string][]string{
-				"Content-Type": {"application/json"},
-			},
-			Body: resBytes,
-		}, nil
-	}
-
-	if statusCode != http.StatusOK {
-		payload := map[string]any{
-			"ok":          false,
-			"status_code": statusCode,
-		}
-		if apiKey != "" {
-			// Alpha path: do NOT echo the upstream body; point at the
-			// configured Provider API key instead.
-			payload["error"] = fmt.Sprintf("commandcode upstream returned %d: check commandcode_api_key", statusCode)
-		} else {
-			payload["error"] = "upstream returned non-200 status"
-			payload["body"] = string(raw)
-		}
-		resBytes, _ := json.Marshal(payload)
-		return ManagementResponse{
-			StatusCode: statusCode,
-			Headers: map[string][]string{
-				"Content-Type": {"application/json"},
-			},
-			Body: resBytes,
-		}, nil
-	}
-
-	// Fetch billing-period (monthly) usage totals; non-fatal if unavailable.
-	var summary *UpstreamUsageSummaryResponse
-	if apiKey != "" {
-		if sumRaw, sumStatus, sumErr := FetchCommandCodeUsageSummaryAlphaRaw(ctx, apiBase, apiKey, hostCallbackID); sumErr == nil && sumStatus == http.StatusOK {
-			var parsed UpstreamUsageSummaryResponse
-			if errSum := json.Unmarshal(sumRaw, &parsed); errSum == nil && parsed.TotalMonthlyCredits > 0 {
-				summary = &parsed
-			}
-		}
-	} else if sumRaw, sumStatus, sumErr := FetchUsageSummaryRaw(ctx, apiBase, sessionToken, hostCallbackID); sumErr == nil && sumStatus == http.StatusOK {
-		var parsed UpstreamUsageSummaryResponse
-		if errSum := json.Unmarshal(sumRaw, &parsed); errSum == nil && parsed.TotalMonthlyCredits > 0 {
-			summary = &parsed
-		}
-	}
-
-	usage, errParse := ParseAndFormatUsage(raw, summary, time.Now().UTC())
-	if errParse != nil {
-		resBytes, _ := json.Marshal(map[string]any{
-			"ok":    false,
-			"error": "failed to parse upstream usage: " + errParse.Error(),
-		})
-		return ManagementResponse{
-			StatusCode: http.StatusBadGateway,
-			Headers: map[string][]string{
-				"Content-Type": {"application/json"},
-			},
-			Body: resBytes,
-		}, nil
-	}
-
-	resBytes, _ := json.Marshal(usage)
-	return ManagementResponse{
-		StatusCode: http.StatusOK,
-		Headers: map[string][]string{
-			"Content-Type": {"application/json"},
-		},
-		Body: resBytes,
-	}, nil
-}
-
-// handleOpenCodeUsage serves GET/POST /plugins/commandcode/opencode/usage.
-// Credentials can be overridden via POST body only (opencode_api_keys list /
-// opencode_api_key scalar); GET queries are read-only against the plugin
-// config — query parameter overrides are intentionally not supported to keep
-// secrets out of URLs.
-//
-// The response is the multi-key OpenCodeMultiKeyResponse envelope (v0.4.0):
-// >=1 key succeeded → 200; keys configured but all upstream-failed → 502; no
-// keys configured at all → 400 with a top-level "no opencode api keys
-// configured ..." error.
-func handleOpenCodeUsage(ctx context.Context, req ManagementRequest, cfg *PluginConfig) (ManagementResponse, error) {
-	apiBase := ""
-	var keys []string
-
-	if req.Method == http.MethodPost && len(req.Body) > 0 {
-		var body struct {
-			OpenCodeAPIKeys []string `json:"opencode_api_keys"`
-			OpenCodeAPIKey  string   `json:"opencode_api_key"`
-			APIKey          string   `json:"api_key"`
-			OpenCodeAPIBase string   `json:"opencode_api_base"`
-		}
-		_ = json.Unmarshal(req.Body, &body)
-		keys = normalizeOpenCodeKeys(body.OpenCodeAPIKeys)
-		if len(keys) == 0 {
-			single := strings.TrimSpace(body.OpenCodeAPIKey)
-			if single == "" {
-				single = strings.TrimSpace(body.APIKey)
-			}
-			if single != "" {
-				keys = []string{single}
-			}
-		}
-		apiBase = body.OpenCodeAPIBase
-	}
-
-	// Fallback to plugin config
-	if len(keys) == 0 && cfg != nil {
-		keys = cfg.GetOpenCodeAPIKeys()
-	}
-	if apiBase == "" && cfg != nil {
-		apiBase = cfg.GetOpenCodeAPIBase()
-	}
-
-	now := time.Now().UTC()
-	if len(keys) == 0 {
-		resBytes, _ := json.Marshal(OpenCodeMultiKeyResponse{
-			OK:        false,
-			Provider:  "opencode_go",
-			Keys:      []OpenCodeKeyResult{},
-			UpdatedAt: now.Format(time.RFC3339),
-			Error:     "no opencode api keys configured. Configure opencode_api_keys (YAML list) or opencode_api_key in the plugin config, or pass opencode_api_keys in the POST body",
-		})
-		return ManagementResponse{
-			StatusCode: http.StatusBadRequest,
-			Headers: map[string][]string{
-				"Content-Type": {"application/json"},
-			},
-			Body: resBytes,
-		}, nil
-	}
-
-	results := QueryOpenCodeKeys(ctx, apiBase, keys, req.HostCallbackID)
-	succeeded := 0
-	for _, r := range results {
-		if r.OK {
-			succeeded++
-		}
-	}
-
-	statusCode := http.StatusOK
-	if succeeded == 0 {
-		statusCode = http.StatusBadGateway
-	}
-	resBytes, _ := json.Marshal(OpenCodeMultiKeyResponse{
-		OK:        succeeded > 0,
-		Provider:  "opencode_go",
-		Keys:      results,
+// queryProvider resolves credentials and runs one provider's per-credential
+// query. It never returns an error: every failure is described on the returned
+// ProviderAccounts (Error) so a single provider cannot abort /all.
+func queryProvider(ctx context.Context, provider string, ov usageOverride, cfg *PluginConfig, hostCallbackID string, now time.Time) *ProviderAccounts {
+	creds, sessionToken := resolveProviderCredentials(provider, ov, cfg)
+	accounts := &ProviderAccounts{
+		Provider:  providerLabel(provider),
+		Accounts:  []Account{},
 		UpdatedAt: now.Format(time.RFC3339),
-	})
-	return ManagementResponse{
-		StatusCode: statusCode,
-		Headers: map[string][]string{
-			"Content-Type": {"application/json"},
-		},
-		Body: resBytes,
-	}, nil
+	}
+
+	if len(creds) == 0 {
+		// Command Code keeps the legacy cookie path: a session token alone is a
+		// legitimate credential and renders as one synthesized card.
+		if provider == ProviderCommandCode && strings.TrimSpace(sessionToken) != "" {
+			creds = []Credential{{APIKey: "", Label: "session token"}}
+		} else {
+			accounts.Error = providerNoCredsMessage(provider)
+			return accounts
+		}
+	}
+
+	apiBase := providerAPIBase(provider, cfg)
+	switch provider {
+	case ProviderOpenCode:
+		accounts.Accounts = QueryOpenCodeAccounts(ctx, apiBase, creds, hostCallbackID, now)
+	case ProviderDeepSeek:
+		accounts.Accounts = QueryDeepSeekAccounts(ctx, apiBase, creds, DeepSeekStoreFor(cfg), hostCallbackID, now)
+	default:
+		accounts.Accounts = QueryCommandCodeAccounts(ctx, apiBase, creds, sessionToken, hostCallbackID, now)
+	}
+
+	accounts.OK = anyAccountOK(accounts.Accounts)
+	if !accounts.OK {
+		accounts.Error = allAccountsFailedMessage(provider, accounts.Accounts)
+	}
+	return accounts
 }
 
-// handleAllUsage serves GET/POST /plugins/commandcode/all: it queries both
-// providers sequentially (no goroutines — the host.http.do bridge's host-side
-// concurrency safety cannot be verified and shared maps would race under -race).
-// Partial failure: OK=true as long as at least one provider succeeds; failures
-// land in the Errors map and successful fields are omitted when absent.
-// HTTP status: any success → 200; all failed due to missing local credentials → 400;
-// all failed due to upstream errors → 502.
-func handleAllUsage(ctx context.Context, req ManagementRequest, cfg *PluginConfig) (ManagementResponse, error) {
-	sessionToken := ""
-	commandcodeAPIKey := ""
-	opencodeKeys := []string{}
-
-	if req.Method == http.MethodPost && len(req.Body) > 0 {
-		var body struct {
-			SessionToken      string   `json:"session_token"`
-			CommandCodeAPIKey string   `json:"commandcode_api_key"`
-			OpencodeAPIKeys   []string `json:"opencode_api_keys"`
-			OpencodeAPIKey    string   `json:"opencode_api_key"`
-		}
-		_ = json.Unmarshal(req.Body, &body)
-		sessionToken = body.SessionToken
-		commandcodeAPIKey = body.CommandCodeAPIKey
-		opencodeKeys = normalizeOpenCodeKeys(body.OpencodeAPIKeys)
-		if len(opencodeKeys) == 0 {
-			if single := strings.TrimSpace(body.OpencodeAPIKey); single != "" {
-				opencodeKeys = []string{single}
-			}
+// anyAccountOK reports whether at least one credential succeeded.
+func anyAccountOK(accounts []Account) bool {
+	for _, acc := range accounts {
+		if acc.OK {
+			return true
 		}
 	}
+	return false
+}
 
-	// Fallback to plugin config
-	if sessionToken == "" && cfg != nil {
-		sessionToken = cfg.GetSessionToken()
+// allAccountsFailedMessage summarises a provider whose credentials all failed.
+// The first account error is inlined because account errors are already
+// sanitised (masked key ids only, never the upstream body).
+func allAccountsFailedMessage(provider string, accounts []Account) string {
+	first := ""
+	for _, acc := range accounts {
+		if acc.Error != "" {
+			first = acc.Error
+			break
+		}
 	}
-	if commandcodeAPIKey == "" && cfg != nil {
-		commandcodeAPIKey = cfg.GetCommandCodeAPIKey()
+	if first == "" {
+		return fmt.Sprintf("all %d %s account queries failed", len(accounts), provider)
 	}
-	if len(opencodeKeys) == 0 && cfg != nil {
-		opencodeKeys = cfg.GetOpenCodeAPIKeys()
-	}
-	apiBase := ""
-	if cfg != nil {
-		apiBase = cfg.GetAPIBase()
-	}
-	ocAPIBase := ""
-	if cfg != nil {
-		ocAPIBase = cfg.GetOpenCodeAPIBase()
-	}
+	return fmt.Sprintf("all %d %s account queries failed: %s", len(accounts), provider, first)
+}
 
+// handleProviderUsage serves GET/POST /plugins/commandcode/usage,
+// /plugins/commandcode/opencode/usage and /plugins/commandcode/deepseek/usage.
+//
+// Status: >=1 account OK -> 200; credentials configured but every account
+// failed -> 502; no credentials at all -> 400 with the local-missing prefix.
+func handleProviderUsage(ctx context.Context, provider string, req ManagementRequest, cfg *PluginConfig) (ManagementResponse, error) {
 	now := time.Now().UTC()
-	resp := AllUsageResponse{OK: false, UpdatedAt: now.Format(time.RFC3339)}
-	errs := make(map[string]string)
-	localMissing := 0
-	upstreamFailed := 0
-	succeeded := 0
+	accounts := queryProvider(ctx, provider, parseUsageOverride(req), cfg, req.HostCallbackID, now)
 
-	// Provider 1: Command Code (reuses executeUsageQuery).
-	ccResp, _ := executeUsageQuery(ctx, apiBase, commandcodeAPIKey, sessionToken, req.HostCallbackID)
-	if ccResp.StatusCode == http.StatusOK {
-		resp.CommandCode = ccResp.Body
-		succeeded++
-	} else {
-		ccErr := extractErrorResponseMessage(ccResp.Body)
-		errs["commandcode"] = ccErr
-		if isLocalCredentialError(ccErr) {
-			localMissing++
+	status := http.StatusOK
+	if !accounts.OK {
+		if isLocalCredentialError(accounts.Error) {
+			status = http.StatusBadRequest
 		} else {
-			upstreamFailed++
+			status = http.StatusBadGateway
 		}
 	}
-
-	// Provider 2: OpenCode Go, one sequential query per configured key
-	// (v0.4.0). >=1 key success counts the provider as successful and the
-	// multi-key payload is inlined; keys configured but all failed is an
-	// upstream failure (a configured-but-invalid key is NOT a local config
-	// problem); zero keys configured is a local missing-credential error.
-	if len(opencodeKeys) > 0 {
-		results := QueryOpenCodeKeys(ctx, ocAPIBase, opencodeKeys, req.HostCallbackID)
-		succeededKeys := 0
-		for _, r := range results {
-			if r.OK {
-				succeededKeys++
-			}
-		}
-		if succeededKeys > 0 {
-			ocBytes, _ := json.Marshal(OpenCodeMultiKeyResponse{
-				OK:        true,
-				Provider:  "opencode_go",
-				Keys:      results,
-				UpdatedAt: now.Format(time.RFC3339),
-			})
-			resp.OpenCode = ocBytes
-			succeeded++
-		} else {
-			errs["opencode"] = fmt.Sprintf("all %d opencode keys failed", len(opencodeKeys))
-			upstreamFailed++
-		}
-	} else {
-		errs["opencode"] = "no opencode api keys configured. Configure opencode_api_keys (YAML list) or opencode_api_key in the plugin config, or pass opencode_api_keys in the POST body"
-		localMissing++
-	}
-
-	if len(errs) > 0 {
-		resp.Errors = errs
-	}
-	resp.OK = succeeded > 0
-
-	statusCode := http.StatusOK
-	if !resp.OK {
-		if upstreamFailed == 0 && localMissing == len(errs) {
-			statusCode = http.StatusBadRequest
-		} else {
-			statusCode = http.StatusBadGateway
-		}
-	}
-
-	resBytes, _ := json.Marshal(resp)
-	return ManagementResponse{
-		StatusCode: statusCode,
-		Headers: map[string][]string{
-			"Content-Type": {"application/json"},
-		},
-		Body: resBytes,
-	}, nil
+	return jsonManagementResponse(status, accounts)
 }
 
-// isLocalCredentialError reports whether an /all provider error is a local
-// configuration problem (missing credential in plugin config), as opposed to
-// an upstream failure. Local-credential errors carry fixed message prefixes;
-// upstream 4xx/5xx never match them, so the /all 400-vs-502 classification
-// does not rely on the HTTP status alone.
+// handleAllProviders serves GET/POST /plugins/commandcode/all.
+//
+// The three providers are queried sequentially on purpose: the host.http.do
+// bridge and the shared DeepSeek store are not documented as safe for
+// concurrent use from a single request, so no goroutines are used here.
+//
+// Status: any provider OK -> 200; every provider missing local credentials ->
+// 400; otherwise 502.
+func handleAllProviders(ctx context.Context, req ManagementRequest, cfg *PluginConfig) (ManagementResponse, error) {
+	now := time.Now().UTC()
+	ov := parseUsageOverride(req)
+
+	resp := AllProvidersResponse{
+		Providers: make(map[string]*ProviderAccounts, 3),
+		Errors:    make(map[string]string, 3),
+		UpdatedAt: now.Format(time.RFC3339),
+	}
+
+	localMissing := 0
+	for _, provider := range []string{ProviderCommandCode, ProviderOpenCode, ProviderDeepSeek} {
+		accounts := queryProvider(ctx, provider, ov, cfg, req.HostCallbackID, now)
+		resp.Providers[provider] = accounts
+		if accounts.OK {
+			resp.OK = true
+			continue
+		}
+		resp.Errors[provider] = accounts.Error
+		if isLocalCredentialError(accounts.Error) {
+			localMissing++
+		}
+	}
+	if len(resp.Errors) == 0 {
+		resp.Errors = nil
+	}
+
+	status := http.StatusOK
+	if !resp.OK {
+		if localMissing == len(resp.Providers) {
+			status = http.StatusBadRequest
+		} else {
+			status = http.StatusBadGateway
+		}
+	}
+	return jsonManagementResponse(status, resp)
+}
+
+// isLocalCredentialError reports whether a provider error is a local
+// configuration problem (missing credential), as opposed to an upstream
+// failure. Only the fixed local-missing prefixes match, so an upstream 4xx/5xx
+// never gets misclassified into the /all 400 bucket.
 func isLocalCredentialError(msg string) bool {
 	for _, prefix := range []string{
 		"session_token is required",
-		"opencode_api_key is required",
-		"no opencode api keys configured",
+		"no commandcode",
+		"no opencode",
+		"no deepseek",
 	} {
 		if strings.HasPrefix(msg, prefix) {
 			return true
@@ -545,10 +459,42 @@ func isLocalCredentialError(msg string) bool {
 	return false
 }
 
+// ---------------------------------------------------------------------------
+// Response helpers.
+// ---------------------------------------------------------------------------
+
+func jsonManagementResponse(status int, payload any) (ManagementResponse, error) {
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return ManagementResponse{
+			StatusCode: http.StatusInternalServerError,
+			Headers: map[string][]string{
+				"Content-Type": {"application/json"},
+			},
+			Body: []byte(`{"ok":false,"error":"failed to encode management response"}`),
+		}, nil
+	}
+	return ManagementResponse{
+		StatusCode: status,
+		Headers: map[string][]string{
+			"Content-Type": {"application/json"},
+		},
+		Body: body,
+	}, nil
+}
+
+func methodNotAllowedResponse() ManagementResponse {
+	resp, _ := jsonManagementResponse(http.StatusMethodNotAllowed, map[string]any{
+		"ok":    false,
+		"error": "method not allowed",
+	})
+	return resp
+}
+
 // queryOpenCodeKey runs the OpenCode Go usage query for a single API key and
-// returns a typed per-key result, shared by handleOpenCodeUsage and
-// handleAllUsage (via QueryOpenCodeKeys). The handler layer is responsible
-// for marshaling the aggregate response and picking the HTTP status code.
+// returns a typed per-key result. It is the per-key primitive behind
+// QueryOpenCodeKeys (usage.go, v0.4.0 API kept intact); the v0.6.0 handlers use
+// QueryOpenCodeAccounts and never touch this function directly.
 func queryOpenCodeKey(ctx context.Context, apiBase, key, hostCallbackID string) (OpenCodeKeyResult, error) {
 	now := time.Now().UTC()
 	res := OpenCodeKeyResult{
@@ -590,15 +536,4 @@ func queryOpenCodeKey(ctx context.Context, apiBase, key, hostCallbackID string) 
 	res.Windows = &usage.Windows
 	res.UpdatedAt = usage.UpdatedAt
 	return res, nil
-}
-
-// extractErrorResponseMessage pulls the "error" field out of a JSON error body.
-func extractErrorResponseMessage(body []byte) string {
-	var parsed struct {
-		Error string `json:"error"`
-	}
-	if err := json.Unmarshal(body, &parsed); err == nil && parsed.Error != "" {
-		return parsed.Error
-	}
-	return "unknown error"
 }

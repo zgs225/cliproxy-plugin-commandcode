@@ -366,6 +366,22 @@ func StartDeepSeekSampler(cfg *PluginConfig) {
 		return
 	}
 
+	store := deepSeekStoreLocked(stateDir, granularity, historyDays)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	deepSeekSamplerCancel = cancel
+	deepSeekSamplerDone = done
+
+	go func() {
+		defer close(done)
+		deepSeekSamplerLoop(ctx, apiBase, creds, store, interval)
+	}()
+}
+
+// deepSeekStoreLocked returns the shared store for the given identity,
+// creating and loading it on first use. Callers must hold deepSeekSamplerMu.
+func deepSeekStoreLocked(stateDir string, granularity time.Duration, historyDays int) *DeepSeekStore {
 	storeKey := fmt.Sprintf("%s|%s|%d", stateDir, granularity, historyDays)
 	if deepSeekSamplerStore == nil || deepSeekSamplerKey != storeKey {
 		store := NewDeepSeekStore(stateDir, granularity, historyDays)
@@ -373,17 +389,18 @@ func StartDeepSeekSampler(cfg *PluginConfig) {
 		deepSeekSamplerStore = store
 		deepSeekSamplerKey = storeKey
 	}
+	return deepSeekSamplerStore
+}
 
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan struct{})
-	deepSeekSamplerCancel = cancel
-	deepSeekSamplerDone = done
-	store := deepSeekSamplerStore
-
-	go func() {
-		defer close(done)
-		deepSeekSamplerLoop(ctx, apiBase, creds, store, interval)
-	}()
+// DeepSeekStoreFor returns the shared balance store for cfg so the management
+// handlers and the background sampler read/write the same history series.
+func DeepSeekStoreFor(cfg *PluginConfig) *DeepSeekStore {
+	if cfg == nil {
+		return nil
+	}
+	deepSeekSamplerMu.Lock()
+	defer deepSeekSamplerMu.Unlock()
+	return deepSeekStoreLocked(cfg.GetStateDir(), cfg.GetPointGranularity(), cfg.GetHistoryDays())
 }
 
 // StopDeepSeekSampler stops the background sampler if running.

@@ -308,31 +308,6 @@ type OpenCodeKeyResult struct {
 	UpdatedAt  string                    `json:"updated_at,omitempty"`
 }
 
-// OpenCodeMultiKeyResponse is the multi-key OpenCode Go usage payload returned
-// by /plugins/commandcode/opencode/usage and the opencode field of /all.
-// Top-level Error is non-empty only when no key is configured at all.
-type OpenCodeMultiKeyResponse struct {
-	OK        bool                `json:"ok"`
-	Provider  string              `json:"provider"` // "opencode_go"
-	Keys      []OpenCodeKeyResult `json:"keys"`
-	UpdatedAt string              `json:"updated_at"`
-	Error     string              `json:"error,omitempty"`
-}
-
-// AllUsageResponse aggregates both providers for /plugins/commandcode/all.
-// Partial failure semantics: each provider's payload is present only on success;
-// failures are reported in Errors. CommandCode carries the raw JSON of
-// FormattedUsageResponse; OpenCode carries the raw JSON of
-// OpenCodeMultiKeyResponse (v0.4.0 breaking change: no longer the single-key
-// OpenCodeFormattedUsageResponse).
-type AllUsageResponse struct {
-	OK          bool              `json:"ok"` // at least one provider succeeded
-	CommandCode json.RawMessage   `json:"commandcode,omitempty"`
-	OpenCode    json.RawMessage   `json:"opencode,omitempty"`
-	Errors      map[string]string `json:"errors,omitempty"`
-	UpdatedAt   string            `json:"updated_at"`
-}
-
 // ---------------------------------------------------------------------------
 // v0.6.0 contract: per-credential accounts, no cross-credential aggregation.
 //
