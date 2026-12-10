@@ -710,14 +710,14 @@ const QuotaPageHTML = `<!DOCTYPE html>
 
     .oc-win-row {
       display: grid;
-      grid-template-columns: 92px 1fr 52px 84px;
+      grid-template-columns: 84px minmax(0, 1fr) 52px 100px;
       align-items: center;
-      gap: 12px;
+      gap: 10px;
     }
 
     @media (max-width: 640px) {
       .oc-win-row {
-        grid-template-columns: 86px 1fr 48px;
+        grid-template-columns: 84px minmax(0, 1fr) 48px;
       }
       .oc-win-reset {
         display: none;
@@ -741,15 +741,22 @@ const QuotaPageHTML = `<!DOCTYPE html>
       font-weight: 700;
       color: var(--text-main);
       white-space: nowrap;
+      text-align: right;
       font-feature-settings: "tnum";
     }
 
     .oc-win-pct.warn { color: var(--warning); }
     .oc-win-pct.bad { color: var(--danger); }
 
-    /* .countdown-timer combo class: smaller reset countdown */
+    /* .countdown-timer combo class: smaller reset countdown.
+       Left-aligned so every row starts its timer at the same x: the grid cell
+       stretches, so right alignment would leave a ragged gap after the percent
+       and make short timers look glued to it. */
     .oc-win-reset {
       font-size: 12px;
+      text-align: left;
+      white-space: nowrap;
+      font-feature-settings: "tnum";
     }
 
     .oc-key-error {
@@ -781,33 +788,33 @@ const QuotaPageHTML = `<!DOCTYPE html>
       }
     }
 
+    /* All tab: one heading row per provider — title on the left, provider status on the right */
+    .all-group-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      margin: 18px 2px 10px;
+    }
+    .all-group-head:first-child {
+      margin-top: 0;
+    }
+
     .all-group-title {
       font-size: 13px;
       font-weight: 700;
       color: var(--text-muted);
-      margin: 8px 0 10px 2px;
-    }
-
-    .all-group-title:first-child {
-      margin-top: 0;
     }
 
     .all-provider-card {
       background: var(--bg-card);
       border: 1px solid var(--border-color);
       border-radius: var(--radius-lg);
-      padding: 20px;
+      padding: 16px;
       box-shadow: var(--shadow-sm);
       display: flex;
       flex-direction: column;
-      gap: 12px;
-    }
-
-    .all-provider-head {
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-      gap: 10px;
+      gap: 8px;
     }
 
     .all-provider-name {
@@ -819,7 +826,26 @@ const QuotaPageHTML = `<!DOCTYPE html>
     .all-provider-body {
       display: flex;
       flex-direction: column;
-      gap: 8px;
+      gap: 6px;
+    }
+
+    /* All tab: a key group is a flat section, not a card nested in a card */
+    #sectionAll .oc-key-group {
+      background: transparent;
+      border: 0;
+      border-radius: 0;
+      padding: 0;
+      box-shadow: none;
+      margin: 0;
+      gap: 6px;
+    }
+    #sectionAll .oc-key-group + .oc-key-group {
+      margin-top: 10px;
+      padding-top: 10px;
+      border-top: 1px solid var(--border-color);
+    }
+    #sectionAll .oc-key-body {
+      gap: 6px;
     }
 
     .all-summary-row {
@@ -1143,19 +1169,19 @@ const QuotaPageHTML = `<!DOCTYPE html>
     <!-- Tab: All -->
     <div id="sectionAll" class="tab-section active">
       <!-- All tab: vertical groups, one group title per provider -->
-      <div class="all-group-title">Command Code</div>
+      <div class="all-group-head">
+        <div class="all-group-title">Command Code</div>
+        <span id="allBadgeCommandcode" class="status-badge"><span class="status-dot"></span><span id="allBadgeTextCommandcode">-</span></span>
+      </div>
       <div class="all-provider-card">
-        <div class="all-provider-head">
-          <span id="allBadgeCommandcode" class="status-badge"><span class="status-dot"></span><span id="allBadgeTextCommandcode">-</span></span>
-        </div>
         <div id="allBodyCommandcode" class="all-provider-body">尚未加载</div>
       </div>
 
-      <div class="all-group-title">OpenCode Go</div>
+      <div class="all-group-head">
+        <div class="all-group-title">OpenCode Go</div>
+        <span id="allBadgeOpencode" class="status-badge"><span class="status-dot"></span><span id="allBadgeTextOpencode">-</span></span>
+      </div>
       <div class="all-provider-card">
-        <div class="all-provider-head">
-          <span id="allBadgeOpencode" class="status-badge"><span class="status-dot"></span><span id="allBadgeTextOpencode">-</span></span>
-        </div>
         <div id="allBodyOpencode" class="all-provider-body">尚未加载</div>
       </div>
     </div>
