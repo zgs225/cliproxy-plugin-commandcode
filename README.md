@@ -54,11 +54,13 @@ v0.6.0 起**每个配置凭据渲染一张独立卡片**（per-credential accoun
 6. **DeepSeek 官方（v0.6.0 新增）**：
    - 只使用 `GET https://api.deepseek.com/user/balance`，展示 `is_available` 与逐币种余额。
    - 余额是**账号级**的；消费由本地采样的余额差分派生（不是账单，见 [DeepSeek 章节](#deepseek-官方余额与派生消费)）。
-7. **嵌入式纯单文件 QuotaCard 资源页**：
-   - 挂载于 `/v0/resource/plugins/commandcode/quota`，零外部 CDN、纯内置 HTML + CSS + JS，深色/浅色自适应。
+7. **嵌入式纯单文件 QuotaCard 资源页（v0.6.1 UI 重写）**：
+   - 挂载于 `/v0/resource/plugins/commandcode/quota`，零外部 CDN、纯内置 HTML + CSS + JS，深色/浅色/自动（跟随宿主主题）三态。
    - 四个 Tab：`All`（无 hash）/ `Command Code`（`#commandcode`）/ `OpenCode Go`（`#opencode`）/ `DeepSeek 官方`（`#deepseek`）。
-   - 卡片头：`label` + 脱敏 `key_id` +（仅 Command Code）Plan chip + 该卡自己的状态 chip；失败卡保留头部，离线卡置灰并显示 `last_success` 时间戳。
-   - Settings drawer 可临时覆盖 Management Key、Command Code Session Token 以及三家 key（每行一个，仅当次请求生效，不持久化）。
+   - 每张卡 = 状态点 + `label` +（仅 Command Code）Plan chip + 状态 chip，下面是窗口行：标签 / 进度条 / 百分比 / 距离重置；Command Code 额外一行 `已用 / 总额 / 可用`。
+   - 5 小时与每周窗口的轨道上有一根**时间进度**刻度（已过时长占比），用来判断“额度消耗快于/慢于时间”；百分比恒定 1 位小数，倒计时 `2小时49分后` 在移动端也可见。
+   - 自动刷新（默认 5 分钟，可关/30s/1m/5m/15m，页面隐藏时暂停）、上次成功载荷缓存（带 `缓存数据` 标记）、骨架屏、冷启动失败的空状态、401/网络错误可关闭 banner。
+   - Settings 对话框（`role=dialog`）可临时覆盖 Management Key、Command Code Session Token 以及三家 key（每行一个，仅当次请求生效，不持久化）。
 
 ---
 
@@ -203,10 +205,15 @@ deepseek_api_keys: [{api_key: "sk-x", label: "主号"}]      # 对象数组（ke
 
 - **访问路径**：`GET http://<cpa-host>:8317/v0/resource/plugins/commandcode/quota`
 - **菜单名**：`用量配额`
-- 页面 JS 从 `localStorage` 读取管理密钥，向 `/v0/management/plugins/commandcode/all` 拉一次数据渲染三家。
-- 布局规则（v0.6.0）：
-  - `All` tab 中每个 provider 只有一行**纯文字标题**（`.provider-head`，无边框/背景/徽标），下面每张账号卡自己成框；不再有 `.all-provider-card` 包裹层。
+- 页面 JS 从 `localStorage` 读取管理密钥，向 `/v0/management/plugins/commandcode/all` 拉数据（POST，可带临时凭据覆盖），自动刷新默认 5 分钟。
+- 布局规则（v0.6.1）：
+  - 卡片网格 `repeat(auto-fill, minmax(360px,1fr))`，容器 1080px：4 张凭据首屏全见；卡片顺序 = 配置顺序。
+  - `All` tab 中每个 provider 只有一行**纯文字标题**（无边框/背景/徽标），下面每张账号卡自己成框；没有 `.all-provider-card` 包裹层。
   - 页面不存在跨账号求和元素，也不存在 provider 级状态徽标（无 `#allBadge*`）；状态 chip 由每张卡自己的 `state` 决定。
+  - 窗口行：`5 小时 / 每周 / 每月` + 6px 轨道 + 百分比（1 位小数）+ `2小时49分后`；缺失窗口整行不渲染（不再画 0% 空条）。
+  - 轨道上唯一标记是**时间进度**（仅 5 小时/每周可推导时长时绘制），`title` 给出 `额度 x% · 时间已过 y%（消耗快于/慢于时间）`。
+  - DeepSeek 卡是余额形态：余额 hero + 预计用尽 + 今日/7天/30天 + `日均 / 采样点 / 覆盖自`；**不画假的百分比进度条**。
+  - 失败卡只显示状态与 `last_success`：`offline / error` 不渲染进度条，也不显示任何金额（绝不显示 0）。
   - 资源页只依赖本插件响应，不读取 CPA 的 usage 统计。
 
 ### 2. 统一 Account 数据结构
@@ -386,14 +393,28 @@ Account 字段说明：
 | `state` | 触发条件 | 页面表现 |
 | :--- | :--- | :--- |
 | `online` | 查询成功，无窗口超限 / 低于 80% | 正常数字 + “正常” chip |
-| `warning` | Command Code / OpenCode 任一窗口 ≥80% | 正常数字 + “紧张” chip |
-| `exceeded` | 任一窗口 `exceeded` / `percent >= 100` | 数字 + “超限” chip |
-| `disabled` | DeepSeek `is_available=false` | 余额数字 + “已停用” chip |
-| `exhausted` | DeepSeek 主币种余额 `<=0`，或趋势显示已用尽 | 余额数字 + “已耗尽” chip |
+| `warning` | Command Code / OpenCode 任一窗口 ≥80% | 正常数字 + “接近上限” chip |
+| `exceeded` | 任一窗口 `exceeded` / `percent >= 100` | 数字 + “已达上限” chip（不写 0） |
+| `disabled` | DeepSeek `is_available=false` | 余额数字 + “已停用” chip，卡片 `opacity .55` |
+| `exhausted` | DeepSeek 主币种余额 `<=0` | 真实 0 余额 + “余额用尽” chip；`is_available=false` 时补 `账户已停用` |
 | `offline` | 传输错误 / 超时 / 响应解析失败 | 卡片置灰 + “离线 · 最后成功 <时间>”（不回填旧余额，也不显示 0） |
 | `error` | 401/403 或其它非 200 | 头部 + 错误说明；401 显示“凭据无效”，**不回显上游 body** |
 
 三态归组：**正常**（`online`/`warning`/`exceeded`）、**不可用**（`disabled`/`exhausted`）、**查询失败**（`offline`/`error`）。失败时**绝不显示 0**：`offline` 只显示离线状态与 `last_success` 时间戳；`401` 提示检查或从配置移除该 key。
+
+---
+
+## 资源页 v0.6.1（UI 重写，无契约变更）
+
+- **纯前端 patch**：JSON 契约、端点、凭据、状态枚举全部不变；只重写 `plugin/quota_page.go` 的 `QuotaPageHTML`（单文件，无构建、无外部资源，文件内不含反引号以便放进 Go 原始字符串）。
+- **布局**：1080px + 两列卡片；窗口行统一为“标签 / 轨道 / 百分比 / 距重置”；Command Code 金额只在卡片底部出现一次；DeepSeek 用余额 hero + 三格消费 + 预计用尽。
+- **时间语义**：百分比恒定 1 位小数；倒计时 `2小时49分后`（移动端不隐藏）；5 小时/每周轨道上画一条时间进度刻度，`title` 解释消耗快于还是慢于时间；取消 80% 刻度线。
+- **交互**：自动刷新（默认 5 分钟，可关/30 秒/1 分钟/5 分钟/15 分钟，`localStorage.quota_autorefresh`，页面隐藏时暂停）；手动刷新保留旧数据只在页头显示进度；上次成功载荷存 `localStorage.quota_last_all` 并在冷启动时带 `缓存数据` 标记先行渲染。
+- **错误**：401/403 → 带「打开设置」的 `role=alert` banner；网络/解析失败 → 带「重试」的 banner；有旧数据时不清空卡片，页头时间戳变红并加 `可能已过期`；**冷启动失败**（无缓存）显示 `无法获取用量数据` 空状态 + 原因 + 重试，页头 `获取失败`。
+- **主题**：读 `localStorage.cli-proxy-theme`（zustand 或 `{theme}` 或裸字符串，`white` 视为 light）；`auto` 时删除 `data-theme` 让 `prefers-color-scheme` 生效；监听 `storage` 与 `matchMedia`，不再轮询。
+- **可访问性**：`role=tablist/tab` + 方向键/Home/End、设置对话框 `aria-modal` + Esc + 焦点归还、`:focus-visible`、`role=alert`、`aria-live=polite` 的更新时间、倒计时 `aria-hidden`（绝对时间在 `title`）、`prefers-reduced-motion`。
+- **对比度**：所有文字与背景 ≥4.5:1（dark 深色面板 5.21:1 起，light 4.58:1 起）；状态色只用于文字/chip/轨道填充。
+- **验收**：仓库内 `make test` 覆盖页面版本一致性、结构 id、冷启动失败文案与 `pagecheck.js`（JS 语法、DOM id、未声明标识符、聚合产物黑名单）；另有本地 `docs/ui-redesign/`（gitignored）的 Playwright 套件 56 项（含契约保真、三视口、键盘、对比度、XSS 稳健性、缓存/自动刷新/401 路径）。
 
 ---
 
@@ -421,7 +442,7 @@ go vet ./...
 go test -race -v ./...
 ```
 
-页面静态检查会校验：四个 Tab 与 hash、所有 `getElementById` 的 id 在 HTML 中存在、无未声明标识符，并断言 v0.5.0 的聚合产物（如 `allBadgeCommandcode`、`all-provider-card`、`valTotalCredits`）已消失。
+页面静态检查会校验：四个 Tab 与 hash、所有 `getElementById` 的 id 在 HTML 中存在、无未声明标识符，并断言 v0.5.0 的聚合产物（如 `allBadgeCommandcode`、`all-provider-card`、`valTotalCredits`）已消失；Go 侧另有 `quota_page_test.go` 断言页面版本号与 `PluginVersion` 一致、必备 id 与空状态文案存在。
 
 ---
 

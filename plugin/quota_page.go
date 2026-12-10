@@ -1,1589 +1,1409 @@
 package plugin
 
-import ()
-
 // QuotaPageHTML contains the full standalone HTML/CSS/JS single-file QuotaCard UI.
 //
-// v0.6.0: one independent card per credential (renderAccountCard), no
-// provider-level status badge, no cross-account aggregation and no provider
-// box. The All tab is a plain-text section heading per provider followed by
-// each account's own card.
-const QuotaPageHTML = `<!DOCTYPE html>
+// v0.6.1 "Quota Ledger" redesign, ported from docs/ui-redesign/mockup-a.html:
+// a flat dashboard (token palette, card grid, tab strip, settings drawer), one
+// self-contained card per credential, no cross-account aggregation, no
+// provider-level status. The page fetches POST /v0/management/plugins/commandcode/all,
+// keeps the last successful payload in localStorage as a first-paint cache,
+// renders only the visible tab, and runs a single 1s countdown loop.
+const QuotaPageHTML = `<!doctype html>
 <html lang="zh-CN">
 <head>
-  <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>用量配额 - CLIProxyAPI</title>
-  <style>
-    :root {
-      --bg-page: #f8fafc;
-      --bg-card: #ffffff;
-      --bg-subtle: #f1f5f9;
-      --border-color: #e2e8f0;
-      --text-main: #0f172a;
-      --text-muted: #64748b;
-      --text-dim: #94a3b8;
-      --primary: #3b82f6;
-      --primary-hover: #2563eb;
-      --primary-subtle: #eff6ff;
-      --success: #10b981;
-      --success-subtle: #ecfdf5;
-      --warning: #f59e0b;
-      --warning-subtle: #fffbeb;
-      --danger: #ef4444;
-      --danger-subtle: #fef2f2;
-      --shadow-sm: 0 1px 2px 0 rgb(0 0 0 / 0.05);
-      --shadow-md: 0 4px 6px -1px rgb(0 0 0 / 0.1), 0 2px 4px -2px rgb(0 0 0 / 0.1);
-      --radius-sm: 6px;
-      --radius-md: 10px;
-      --radius-lg: 16px;
-    }
-
-    /* Auto mode fallback: when no explicit data-theme is set, follow OS dark preference */
-    @media (prefers-color-scheme: dark) {
-      :root:not([data-theme="light"]):not([data-theme="white"]) {
-        --bg-page: #0b0f19;
-        --bg-card: #151d30;
-        --bg-subtle: #1e293b;
-        --border-color: #334155;
-        --text-main: #f8fafc;
-        --text-muted: #94a3b8;
-        --text-dim: #64748b;
-        --primary: #60a5fa;
-        --primary-hover: #3b82f6;
-        --primary-subtle: rgba(59, 130, 246, 0.12);
-        --success: #34d399;
-        --success-subtle: rgba(16, 185, 129, 0.12);
-        --warning: #fbbf24;
-        --warning-subtle: rgba(245, 158, 11, 0.12);
-        --danger: #f87171;
-        --danger-subtle: rgba(239, 68, 68, 0.12);
-        --shadow-sm: 0 1px 2px 0 rgb(0 0 0 / 0.3);
-        --shadow-md: 0 4px 6px -1px rgb(0 0 0 / 0.4);
-      }
-    }
-
-    /* Explicit dark theme from Management Center */
-    :root[data-theme="dark"] {
-      --bg-page: #0b0f19;
-      --bg-card: #151d30;
-      --bg-subtle: #1e293b;
-      --border-color: #334155;
-      --text-main: #f8fafc;
-      --text-muted: #94a3b8;
-      --text-dim: #64748b;
-      --primary: #60a5fa;
-      --primary-hover: #3b82f6;
-      --primary-subtle: rgba(59, 130, 246, 0.12);
-      --success: #34d399;
-      --success-subtle: rgba(16, 185, 129, 0.12);
-      --warning: #fbbf24;
-      --warning-subtle: rgba(245, 158, 11, 0.12);
-      --danger: #f87171;
-      --danger-subtle: rgba(239, 68, 68, 0.12);
-      --shadow-sm: 0 1px 2px 0 rgb(0 0 0 / 0.3);
-      --shadow-md: 0 4px 6px -1px rgb(0 0 0 / 0.4);
-    }
-
-    /* Explicit white / light theme from Management Center: overrides OS dark preference */
-    :root[data-theme="white"],
-    :root[data-theme="light"] {
-      --bg-page: #f8fafc;
-      --bg-card: #ffffff;
-      --bg-subtle: #f1f5f9;
-      --border-color: #e2e8f0;
-      --text-main: #0f172a;
-      --text-muted: #64748b;
-      --text-dim: #94a3b8;
-      --primary: #3b82f6;
-      --primary-hover: #2563eb;
-      --primary-subtle: #eff6ff;
-      --success: #10b981;
-      --success-subtle: #ecfdf5;
-      --warning: #f59e0b;
-      --warning-subtle: #fffbeb;
-      --danger: #ef4444;
-      --danger-subtle: #fef2f2;
-      --shadow-sm: 0 1px 2px 0 rgb(0 0 0 / 0.05);
-      --shadow-md: 0 4px 6px -1px rgb(0 0 0 / 0.1), 0 2px 4px -2px rgb(0 0 0 / 0.1);
-    }
-
-    * {
-      box-sizing: border-box;
-      margin: 0;
-      padding: 0;
-    }
-
-    body {
-      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
-      background-color: var(--bg-page);
-      color: var(--text-main);
-      min-height: 100vh;
-      padding: 24px 16px;
-      display: flex;
-      justify-content: center;
-      align-items: flex-start;
-      line-height: 1.5;
-    }
-
-    .container {
-      width: 100%;
-      max-width: 860px;
-      margin: 0 auto;
-    }
-
-    .header-card {
-      background: var(--bg-card);
-      border: 1px solid var(--border-color);
-      border-radius: var(--radius-lg);
-      padding: 20px 24px;
-      margin-bottom: 20px;
-      box-shadow: var(--shadow-sm);
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-      flex-wrap: wrap;
-      gap: 16px;
-    }
-
-    .brand-section {
-      display: flex;
-      align-items: center;
-      gap: 14px;
-    }
-
-    .brand-icon {
-      width: 44px;
-      height: 44px;
-      border-radius: var(--radius-md);
-      background: linear-gradient(135deg, #3b82f6, #8b5cf6);
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      color: white;
-      box-shadow: 0 4px 10px rgba(59, 130, 246, 0.3);
-    }
-
-    .brand-icon svg {
-      width: 26px;
-      height: 26px;
-    }
-
-    .brand-title {
-      font-size: 20px;
-      font-weight: 700;
-      color: var(--text-main);
-      display: flex;
-      align-items: center;
-      gap: 8px;
-    }
-
-    .version-tag {
-      font-size: 11px;
-      font-weight: 600;
-      padding: 2px 8px;
-      border-radius: 9999px;
-      background: var(--primary-subtle);
-      color: var(--primary);
-      border: 1px solid var(--primary);
-    }
-
-    .plan-tag {
-      font-size: 11px;
-      font-weight: 700;
-      padding: 2px 10px;
-      border-radius: 9999px;
-      background: linear-gradient(135deg, rgba(139, 92, 246, 0.15), rgba(59, 130, 246, 0.15));
-      color: #8b5cf6;
-      border: 1px solid rgba(139, 92, 246, 0.35);
-      display: inline-flex;
-      align-items: center;
-      gap: 4px;
-      letter-spacing: 0.3px;
-      white-space: nowrap;
-    }
-
-    :root[data-theme="dark"] .plan-tag {
-      background: linear-gradient(135deg, rgba(167, 139, 250, 0.2), rgba(96, 165, 250, 0.2));
-      color: #c084fc;
-      border-color: rgba(167, 139, 250, 0.45);
-    }
-
-    @media (prefers-color-scheme: dark) {
-      :root:not([data-theme="light"]):not([data-theme="white"]) .plan-tag {
-        background: linear-gradient(135deg, rgba(167, 139, 250, 0.2), rgba(96, 165, 250, 0.2));
-        color: #c084fc;
-        border-color: rgba(167, 139, 250, 0.45);
-      }
-    }
-
-    .action-group {
-      display: flex;
-      align-items: center;
-      gap: 10px;
-    }
-
-    /* Per-account status chip only: never provider-level */
-    .status-badge {
-      display: inline-flex;
-      align-items: center;
-      gap: 6px;
-      font-size: 12px;
-      font-weight: 600;
-      padding: 3px 10px;
-      border-radius: 9999px;
-      background: var(--bg-subtle);
-      color: var(--text-muted);
-      border: 1px solid var(--border-color);
-      white-space: nowrap;
-    }
-
-    .status-dot {
-      width: 7px;
-      height: 7px;
-      border-radius: 50%;
-      background: var(--text-dim);
-    }
-
-    .status-badge.online .status-dot { background: var(--success); }
-    .status-badge.online { background: var(--success-subtle); color: var(--success); border-color: rgba(16, 185, 129, 0.3); }
-
-    .status-badge.warning .status-dot { background: var(--warning); }
-    .status-badge.warning { background: var(--warning-subtle); color: var(--warning); border-color: rgba(245, 158, 11, 0.3); }
-
-    .status-badge.exceeded .status-dot { background: var(--danger); }
-    .status-badge.exceeded { background: var(--danger-subtle); color: var(--danger); border-color: rgba(239, 68, 68, 0.3); }
-
-    .btn {
-      display: inline-flex;
-      align-items: center;
-      gap: 6px;
-      font-size: 13px;
-      font-weight: 600;
-      padding: 8px 14px;
-      border-radius: var(--radius-md);
-      cursor: pointer;
-      transition: all 0.2s ease;
-      border: 1px solid var(--border-color);
-      background: var(--bg-card);
-      color: var(--text-main);
-      outline: none;
-    }
-
-    .btn:hover {
-      background: var(--bg-subtle);
-      border-color: var(--primary);
-    }
-
-    .btn-primary {
-      background: var(--primary);
-      color: white;
-      border-color: var(--primary);
-    }
-
-    .btn-primary:hover {
-      background: var(--primary-hover);
-      border-color: var(--primary-hover);
-    }
-
-    .btn svg {
-      width: 15px;
-      height: 15px;
-    }
-
-    .spin {
-      animation: spin 1s linear infinite;
-    }
-
-    @keyframes spin {
-      from { transform: rotate(0deg); }
-      to { transform: rotate(360deg); }
-    }
-
-    /* Error / Warning Alert Banner */
-    .alert {
-      display: none;
-      padding: 14px 18px;
-      border-radius: var(--radius-md);
-      margin-bottom: 20px;
-      font-size: 13px;
-      align-items: center;
-      gap: 10px;
-      border: 1px solid transparent;
-    }
-
-    .alert.show {
-      display: flex;
-    }
-
-    .alert-danger {
-      background: var(--danger-subtle);
-      color: var(--danger);
-      border-color: rgba(239, 68, 68, 0.3);
-    }
-
-    .alert-warning {
-      background: var(--warning-subtle);
-      color: var(--warning);
-      border-color: rgba(245, 158, 11, 0.3);
-    }
-
-    /* Drawer / Settings */
-    .settings-drawer {
-      display: none;
-      background: var(--bg-card);
-      border: 1px solid var(--border-color);
-      border-radius: var(--radius-lg);
-      padding: 20px;
-      margin-bottom: 20px;
-      box-shadow: var(--shadow-sm);
-    }
-
-    .settings-drawer.open {
-      display: block;
-    }
-
-    .drawer-title {
-      font-size: 15px;
-      font-weight: 700;
-      margin-bottom: 14px;
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-    }
-
-    .form-grid {
-      display: grid;
-      grid-template-columns: 1fr 1fr;
-      gap: 14px;
-    }
-
-    .form-grid.three {
-      grid-template-columns: 1fr 1fr 1fr;
-      margin-top: 14px;
-    }
-
-    @media (max-width: 700px) {
-      .form-grid,
-      .form-grid.three {
-        grid-template-columns: 1fr;
-      }
-    }
-
-    .form-group {
-      display: flex;
-      flex-direction: column;
-      gap: 6px;
-    }
-
-    .form-group label {
-      font-size: 12px;
-      font-weight: 600;
-      color: var(--text-muted);
-    }
-
-    .form-control {
-      background: var(--bg-subtle);
-      border: 1px solid var(--border-color);
-      border-radius: var(--radius-sm);
-      padding: 8px 12px;
-      font-size: 13px;
-      color: var(--text-main);
-      outline: none;
-      font-family: monospace;
-    }
-
-    .form-control:focus {
-      border-color: var(--primary);
-    }
-
-    textarea.form-control {
-      resize: vertical;
-    }
-
-    .form-hint {
-      font-size: 11px;
-      color: var(--text-dim);
-    }
-
-    /* Tab bar */
-    .tab-bar {
-      display: flex;
-      gap: 6px;
-      background: var(--bg-card);
-      border: 1px solid var(--border-color);
-      border-radius: var(--radius-lg);
-      padding: 6px;
-      margin-bottom: 20px;
-      box-shadow: var(--shadow-sm);
-      flex-wrap: wrap;
-    }
-
-    .tab-btn {
-      flex: 1 1 auto;
-      border: none;
-      background: transparent;
-      color: var(--text-muted);
-      font-size: 13px;
-      font-weight: 600;
-      padding: 8px 12px;
-      border-radius: var(--radius-md);
-      cursor: pointer;
-      transition: all 0.2s ease;
-      font-family: inherit;
-      white-space: nowrap;
-    }
-
-    .tab-btn:hover {
-      color: var(--text-main);
-      background: var(--bg-subtle);
-    }
-
-    .tab-btn.active {
-      background: var(--primary);
-      color: #fff;
-    }
-
-    .tab-section {
-      display: none;
-    }
-
-    .tab-section.active {
-      display: block;
-    }
-
-    /* All tab provider heading: plain text only — no border, background, card
-       or badge. Accounts below are never boxed together. */
-    .provider-head {
-      font-size: 13px;
-      font-weight: 700;
-      color: var(--text-muted);
-      letter-spacing: 0.3px;
-      margin: 18px 2px 10px;
-    }
-
-    .provider-head:first-child {
-      margin-top: 0;
-    }
-
-    /* Provider-level failure line, shown inside that provider section only */
-    .err-line {
-      display: none;
-      font-size: 12px;
-      color: var(--danger);
-      background: var(--danger-subtle);
-      border: 1px solid rgba(239, 68, 68, 0.3);
-      border-radius: var(--radius-sm);
-      padding: 8px 10px;
-      margin-bottom: 10px;
-      word-break: break-all;
-    }
-
-    .err-line.show {
-      display: block;
-    }
-
-    .empty-hint {
-      font-size: 12.5px;
-      color: var(--text-dim);
-      padding: 4px 2px 10px;
-    }
-
-    .acct-list {
-      display: flex;
-      flex-direction: column;
-    }
-
-    /* One self-contained card per account (own border/background/padding) */
-    .acct-card {
-      background: var(--bg-card);
-      border: 1px solid var(--border-color);
-      border-radius: var(--radius-lg);
-      padding: 16px 18px;
-      box-shadow: var(--shadow-sm);
-      display: flex;
-      flex-direction: column;
-      gap: 10px;
-      margin-bottom: 12px;
-    }
-
-    /* offline/error: keep previous numbers but grey the card out */
-    .acct-card.is-down {
-      filter: grayscale(0.6);
-      opacity: 0.72;
-    }
-
-    .acct-head {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 10px;
-    }
-
-    .acct-id {
-      display: flex;
-      align-items: center;
-      gap: 8px;
-      flex-wrap: wrap;
-      min-width: 0;
-    }
-
-    .acct-label {
-      font-size: 14px;
-      font-weight: 700;
-      color: var(--text-main);
-    }
-
-    .acct-key {
-      font-family: monospace;
-      font-size: 11px;
-      color: var(--text-dim);
-    }
-
-    .acct-note {
-      font-size: 11.5px;
-      color: var(--text-muted);
-      word-break: break-word;
-    }
-
-    .acct-rows {
-      display: flex;
-      flex-direction: column;
-      gap: 8px;
-    }
-
-    /* Window row: name | bar (minmax(0,1fr) so long timers never squeeze it)
-       | right-aligned percent | left-aligned countdown */
-    .oc-win-row {
-      display: grid;
-      grid-template-columns: 84px minmax(0, 1fr) 52px 96px;
-      align-items: center;
-      gap: 10px;
-    }
-
-    @media (max-width: 640px) {
-      .oc-win-row {
-        grid-template-columns: 84px minmax(0, 1fr) 48px;
-      }
-      .oc-win-reset {
-        display: none;
-      }
-    }
-
-    .oc-win-name {
-      font-size: 12px;
-      font-weight: 600;
-      color: var(--text-muted);
-      white-space: nowrap;
-    }
-
-    .oc-win-bar {
-      height: 8px;
-    }
-
-    .oc-win-pct {
-      font-size: 13px;
-      font-weight: 700;
-      color: var(--text-main);
-      white-space: nowrap;
-      text-align: right;
-      font-feature-settings: "tnum";
-    }
-
-    .oc-win-pct.warn { color: var(--warning); }
-    .oc-win-pct.bad { color: var(--danger); }
-
-    .oc-win-reset {
-      font-size: 12px;
-      text-align: left;
-      white-space: nowrap;
-      font-feature-settings: "tnum";
-    }
-
-    .countdown-timer {
-      font-size: 12px;
-      font-weight: 700;
-      color: var(--text-main);
-      font-family: monospace;
-      letter-spacing: 0.5px;
-    }
-
-    /* Command Code money sub-line: aligned under the progress bar */
-    .acct-win-money {
-      font-size: 11.5px;
-      color: var(--text-dim);
-      padding-left: 94px;
-      margin-top: -4px;
-      font-feature-settings: "tnum";
-    }
-
-    /* Label/value lines: credits, balance, spend, trend, samples */
-    .acct-kv {
-      display: flex;
-      gap: 10px;
-      align-items: baseline;
-      font-size: 12.5px;
-    }
-
-    .acct-kv-label {
-      flex: 0 0 auto;
-      min-width: 34px;
-      color: var(--text-muted);
-      font-weight: 600;
-    }
-
-    .acct-kv-val {
-      color: var(--text-main);
-      font-feature-settings: "tnum";
-      word-break: break-word;
-    }
-
-    /* Progress bar */
-    .progress-track {
-      width: 100%;
-      height: 12px;
-      background: var(--bg-subtle);
-      border-radius: 9999px;
-      overflow: hidden;
-      position: relative;
-    }
-
-    .progress-bar {
-      height: 100%;
-      border-radius: 9999px;
-      transition: width 0.6s cubic-bezier(0.4, 0, 0.2, 1), background 0.3s ease;
-      width: 0%;
-      background: linear-gradient(90deg, #10b981, #06b6d4);
-    }
-
-    .progress-bar.warning {
-      background: linear-gradient(90deg, #f59e0b, #fbbf24);
-    }
-
-    .progress-bar.danger {
-      background: linear-gradient(90deg, #ef4444, #f87171);
-    }
-
-    /* Footer */
-    .footer-bar {
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-      flex-wrap: wrap;
-      gap: 12px;
-      padding: 12px 8px;
-      font-size: 12px;
-      color: var(--text-dim);
-    }
-  </style>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>用量配额 · QuotaCard v0.6.1</title>
+<style>
+:root{
+  --sp-1:4px; --sp-2:8px; --sp-3:12px; --sp-4:16px; --sp-5:24px; --sp-6:32px;
+  --r-sm:6px; --r-md:10px; --r-full:999px;
+  --fs-xs:11px; --fs-sm:12px; --fs-md:13px; --fs-lg:15px; --fs-xl:20px; --fs-hero:28px;
+  --font: -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,"Noto Sans SC","Helvetica Neue",Arial,sans-serif;
+  --mono: ui-monospace,SFMono-Regular,"SF Mono",Menlo,Consolas,monospace;
+  --bg:#0a0e14; --surface:#10161f; --surface-2:#161f2b; --surface-3:#1c2734;
+  --line:#1f2a38; --line-strong:#2c3a4d;
+  --fg:#e7eef8; --fg-muted:#97a6bb; --fg-dim:#7a8ba0;
+  --accent:#6aa2ff; --accent-soft:rgba(106,162,255,.14);
+  --ok:#3ddc97; --ok-bar:#2bb673; --warn:#f2b544; --warn-bar:#d99a2b;
+  --crit:#ff6b6b; --crit-bar:#e04848; --info:#59c2ff;
+  --shadow:none;
+}
+:root[data-theme="light"]{
+  --bg:#f6f8fb; --surface:#ffffff; --surface-2:#f1f5f9; --surface-3:#e9eff7;
+  --line:#e3e9f2; --line-strong:#cbd6e5;
+  --fg:#0f172a; --fg-muted:#55657a; --fg-dim:#5d6d82;
+  --accent:#2563eb; --accent-soft:#eaf1ff;
+  --ok:#0a7a55; --ok-bar:#0e8f66; --warn:#b45309; --warn-bar:#b45309;
+  --crit:#c02626; --crit-bar:#c02626; --info:#0b6b9c;
+}
+/* auto theme carries no data-theme attribute: the OS decides (DESIGN 6) */
+@media (prefers-color-scheme: light){
+  :root:not([data-theme="dark"]){
+    --bg:#f6f8fb; --surface:#ffffff; --surface-2:#f1f5f9; --surface-3:#e9eff7;
+    --line:#e3e9f2; --line-strong:#cbd6e5;
+    --fg:#0f172a; --fg-muted:#55657a; --fg-dim:#5d6d82;
+    --accent:#2563eb; --accent-soft:#eaf1ff;
+    --ok:#0a7a55; --ok-bar:#0e8f66; --warn:#b45309; --warn-bar:#b45309;
+    --crit:#c02626; --crit-bar:#c02626; --info:#0b6b9c;
+  }
+}
+*,*::before,*::after{box-sizing:border-box}
+html{background:var(--bg)}
+body{
+  margin:0; background:var(--bg); color:var(--fg);
+  font-family:var(--font); font-size:var(--fs-md); line-height:1.5;
+  font-variant-numeric:tabular-nums; -webkit-font-smoothing:antialiased;
+}
+button,select,input,textarea{font:inherit;color:inherit}
+[hidden]{display:none!important}
+.sr-only{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap;border:0}
+:focus-visible{outline:2px solid var(--accent);outline-offset:2px;border-radius:var(--r-sm)}
+
+.app{max-width:1080px;margin:0 auto;padding:var(--sp-4) var(--sp-5) var(--sp-6)}
+
+/* ---------- header ---------- */
+.page-head{display:flex;align-items:center;gap:var(--sp-3);min-height:40px;flex-wrap:wrap}
+.brand{display:flex;align-items:center;gap:var(--sp-2);min-width:0}
+.brand .mark{color:var(--accent);flex:0 0 auto;display:block}
+.brand-title{font-size:var(--fs-lg);font-weight:600;letter-spacing:.01em;white-space:nowrap}
+.chip-version{font-family:var(--mono);font-size:var(--fs-xs);color:var(--fg-muted);background:var(--surface-2);border-radius:var(--r-sm);padding:1px 6px;flex:0 0 auto;line-height:1.5}
+.head-tools{display:flex;align-items:center;gap:var(--sp-2);flex-wrap:wrap;justify-content:flex-end}
+.updated{font-size:var(--fs-sm);color:var(--fg-muted);white-space:nowrap;margin-left:auto;margin-right:var(--sp-1)}
+.updated.is-warn{color:var(--warn)}
+.updated.is-crit{color:var(--crit)}
+.select-wrap{position:relative;display:inline-flex}
+.select-wrap::after{content:"";position:absolute;right:9px;top:50%;width:5px;height:5px;border-right:1px solid var(--fg-muted);border-bottom:1px solid var(--fg-muted);transform:translateY(-70%) rotate(45deg);pointer-events:none}
+#autoRefresh{appearance:none;-webkit-appearance:none;background:var(--surface-2);color:var(--fg-muted);border:1px solid var(--line);border-radius:var(--r-sm);padding:5px 24px 5px 9px;font-size:var(--fs-sm);cursor:pointer;line-height:1.4}
+#autoRefresh:hover{color:var(--fg);border-color:var(--line-strong)}
+
+.btn{display:inline-flex;align-items:center;gap:6px;background:var(--surface-2);color:var(--fg-muted);border:1px solid var(--line);border-radius:var(--r-sm);padding:5px 10px;font-size:var(--fs-sm);font-weight:500;cursor:pointer;line-height:1.4;white-space:nowrap}
+.btn:hover{color:var(--fg);border-color:var(--line-strong)}
+.btn-primary{background:var(--accent);border-color:var(--accent);color:var(--bg);font-weight:600}
+.btn-primary:hover{color:var(--bg);filter:brightness(1.06)}
+.btn-primary:disabled{opacity:.72;cursor:default}
+.btn-icon{display:inline-flex;align-items:center;justify-content:center;width:30px;height:30px;background:var(--surface-2);border:1px solid var(--line);border-radius:var(--r-sm);color:var(--fg-muted);cursor:pointer;padding:0;flex:0 0 auto}
+.btn-icon:hover{color:var(--fg);border-color:var(--line-strong)}
+.btn-link{background:none;border:0;padding:0;color:var(--crit);font-size:inherit;text-decoration:underline;cursor:pointer}
+.w-full{width:100%;justify-content:center}
+.spinner{width:12px;height:12px;border:2px solid currentColor;border-top-color:transparent;border-radius:50%;display:none;flex:0 0 auto}
+.is-loading .spinner{display:inline-block;animation:spin .8s linear infinite}
+@keyframes spin{to{transform:rotate(360deg)}}
+
+/* ---------- banner ---------- */
+.banner{display:flex;align-items:center;gap:var(--sp-2);margin-top:var(--sp-3);padding:var(--sp-2) var(--sp-3);border:1px solid var(--line-strong);border-radius:var(--r-sm);background:var(--surface-2);font-size:var(--fs-sm);color:var(--fg)}
+.banner-text{flex:1 1 auto;min-width:0}
+
+/* ---------- tabs ---------- */
+.tabs{display:flex;gap:2px;background:var(--surface-2);border:1px solid var(--line);border-radius:var(--r-full);padding:3px;margin-top:var(--sp-3);height:34px;overflow-x:auto;scrollbar-width:none}
+.tabs::-webkit-scrollbar{display:none}
+.tab{flex:0 0 auto;border:0;background:none;color:var(--fg-muted);font-size:var(--fs-sm);font-weight:500;padding:0 var(--sp-3);border-radius:var(--r-full);height:100%;cursor:pointer;white-space:nowrap}
+.tab:hover{color:var(--fg)}
+.tab[aria-selected="true"]{background:var(--surface-3);color:var(--fg);font-weight:600}
+
+/* ---------- body ---------- */
+main{margin-top:var(--sp-4)}
+.provider{margin-top:var(--sp-4)}
+.provider:first-child{margin-top:0}
+.prov-title{font-size:var(--fs-sm);font-weight:600;color:var(--fg-muted);letter-spacing:.04em;margin:0 0 var(--sp-2)}
+.prov-error{margin:0 0 var(--sp-2);font-size:var(--fs-sm);color:var(--crit);display:flex;align-items:center;gap:var(--sp-2);flex-wrap:wrap}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(360px,100%),1fr));gap:var(--sp-3)}
+.empty{margin:0;font-size:var(--fs-sm);color:var(--fg-dim);padding:var(--sp-3) 0}
+
+/* ---------- card ---------- */
+.card{background:var(--surface);border:1px solid var(--line);border-radius:var(--r-md);padding:var(--sp-3);display:flex;flex-direction:column;gap:var(--sp-2);min-width:0}
+.card.is-dim{opacity:.55}
+.card.is-down{align-self:start}
+.card-head{display:flex;align-items:center;gap:var(--sp-2);min-height:22px;min-width:0}
+.dot{width:8px;height:8px;border-radius:50%;flex:0 0 auto;background:currentColor}
+.card-label{font-size:var(--fs-lg);font-weight:600;line-height:1.2;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0;flex:0 1 auto}
+.chip-plan{font-family:var(--mono);font-size:var(--fs-xs);color:var(--fg-muted);background:var(--surface-2);border:1px solid var(--line);border-radius:var(--r-sm);padding:0 5px;line-height:16px;flex:0 0 auto}
+.chip{display:inline-flex;align-items:center;gap:5px;font-size:var(--fs-xs);background:var(--surface-2);border:1px solid var(--line);border-radius:var(--r-full);padding:1px 8px;white-space:nowrap;flex:0 0 auto;line-height:1.5}
+.chip .chip-dot{width:6px;height:6px;border-radius:50%;background:currentColor;flex:0 0 auto}
+.chip-state{margin-left:auto}
+.tone-ok{color:var(--ok)}
+.tone-warn{color:var(--warn)}
+.tone-crit{color:var(--crit)}
+.tone-dim{color:var(--fg-dim)}
+/* offline / 已停用 chip text needs --fg-muted contrast; the dot stays dim */
+.chip.tone-dim{color:var(--fg-muted)}
+
+.card-sub{display:flex;align-items:baseline;gap:6px;font-family:var(--mono);font-size:var(--fs-xs);color:var(--fg-dim);min-width:0}
+.card-sub-key{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.stale-suffix{color:var(--warn);white-space:nowrap}
+.card-note{margin:0;font-size:var(--fs-sm);color:var(--fg-muted);overflow-wrap:anywhere}
+
+/* ---------- meters ---------- */
+.meters{display:flex;flex-direction:column;gap:var(--sp-2);margin-top:var(--sp-1)}
+.meter{display:grid;grid-template-columns:56px minmax(0,1fr) 52px 112px;gap:10px;align-items:center;min-height:22px}
+.meter-label{font-size:var(--fs-sm);color:var(--fg-muted);white-space:nowrap}
+.meter-track{position:relative;height:6px;background:var(--surface-2);border-radius:var(--r-full);min-width:0}
+.meter-fill{height:100%;border-radius:var(--r-full)}
+.bfill-ok{background:var(--ok-bar)}
+.bfill-warn{background:var(--warn-bar)}
+.bfill-crit{background:var(--crit-bar)}
+.meter-now{position:absolute;top:0;width:2px;height:100%;background:var(--fg-dim);opacity:.6;border-radius:1px;transform:translateX(-1px)}
+.meter-pct{font-size:var(--fs-sm);font-weight:600;text-align:right;white-space:nowrap}
+.meter-reset{font-family:var(--mono);font-size:var(--fs-sm);color:var(--fg-muted);text-align:right;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+
+.card-foot{display:flex;justify-content:space-between;gap:var(--sp-2);border-top:1px solid var(--line);padding-top:var(--sp-2);margin-top:auto;font-size:var(--fs-sm);color:var(--fg-muted);white-space:nowrap}
+
+/* ---------- deepseek ---------- */
+.ds{display:flex;flex-direction:column;gap:6px;flex:1;margin-top:var(--sp-1);min-width:0}
+.ds-hero{display:flex;align-items:baseline;justify-content:space-between;gap:var(--sp-2);flex-wrap:wrap}
+.ds-balance{font-size:var(--fs-hero);font-weight:600;line-height:1.15;letter-spacing:-.01em}
+.ds-runway{font-size:var(--fs-sm);color:var(--fg-muted);text-align:right}
+.ds-cur-line,.ds-sub{font-size:var(--fs-sm);color:var(--fg-dim);overflow-wrap:anywhere}
+.ds-spend{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));border-top:1px solid var(--line);margin-top:var(--sp-1);padding-top:var(--sp-2)}
+.spend-cell{display:flex;flex-direction:column;gap:2px;min-width:0;padding-right:var(--sp-3)}
+.spend-cell + .spend-cell{border-left:1px solid var(--line);padding-left:var(--sp-3)}
+.kv-k{font-size:var(--fs-xs);color:var(--fg-dim);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.kv-v{font-size:var(--fs-lg);font-weight:600;white-space:nowrap}
+.ds-meta{font-size:var(--fs-sm);color:var(--fg-dim);margin-top:auto;overflow-wrap:anywhere}
+
+/* ---------- footer ---------- */
+.page-foot{display:flex;justify-content:space-between;gap:var(--sp-3);border-top:1px solid var(--line);margin-top:var(--sp-5);padding-top:var(--sp-3);font-size:var(--fs-xs);color:var(--fg-dim);flex-wrap:wrap}
+
+/* ---------- settings ---------- */
+.scrim{position:fixed;inset:0;background:rgba(3,6,11,.55);z-index:30}
+.settings{position:fixed;top:0;right:0;bottom:0;width:420px;max-width:100%;background:var(--surface);border-left:1px solid var(--line);z-index:31;display:flex;flex-direction:column;transform:translateX(100%);visibility:hidden;transition:transform .18s ease}
+.settings.is-open{transform:none;visibility:visible}
+.settings-head{display:flex;align-items:center;justify-content:space-between;gap:var(--sp-2);padding:var(--sp-3) var(--sp-4);border-bottom:1px solid var(--line)}
+.settings-head h2{font-size:var(--fs-lg);font-weight:600;margin:0}
+.settings-body{padding:var(--sp-3) var(--sp-4) var(--sp-5);overflow-y:auto;display:flex;flex-direction:column;gap:var(--sp-4)}
+.set-group{display:flex;flex-direction:column;gap:var(--sp-2)}
+.set-group h3{font-size:var(--fs-sm);font-weight:600;color:var(--fg-muted);margin:0;letter-spacing:.04em}
+.set-group label{font-size:var(--fs-sm);color:var(--fg-muted)}
+input[type=password],input[type=text],textarea{background:var(--surface-2);border:1px solid var(--line-strong);border-radius:var(--r-sm);padding:6px 8px;color:var(--fg);font-size:var(--fs-sm);font-family:var(--mono);width:100%}
+textarea{resize:vertical;min-height:44px;line-height:1.5}
+.hint{margin:0;font-size:var(--fs-xs);color:var(--fg-dim)}
+.key-row{display:flex;gap:var(--sp-2)}
+.key-row input{flex:1 1 auto;min-width:0}
+details summary{cursor:pointer;font-size:var(--fs-sm);color:var(--fg-muted);list-style:none}
+details summary::-webkit-details-marker{display:none}
+details summary::before{content:"\25B8  ";color:var(--fg-dim)}
+details[open] summary::before{content:"\25BE  "}
+details[open] summary{margin-bottom:var(--sp-2)}
+details .set-group{display:flex;flex-direction:column;gap:var(--sp-2)}
+
+/* ---------- responsive ---------- */
+@media (min-width:640px) and (max-width:999px){
+  .grid{grid-template-columns:minmax(0,1fr)}
+}
+@media (max-width:639px){
+  .app{padding:var(--sp-3)}
+  .page-head{row-gap:var(--sp-2)}
+  .brand{order:1}
+  .head-tools{order:3;margin-left:0;flex:1 1 100%;justify-content:flex-end}
+  .updated{order:2;flex:1 1 100%;font-size:var(--fs-sm);margin:0;text-align:left}
+  .tab{padding:0 var(--sp-2);font-size:var(--fs-xs)}
+  main{margin-top:var(--sp-3)}
+  .provider{margin-top:var(--sp-3)}
+  .meter{grid-template-columns:minmax(0,1fr) 104px;grid-template-areas:"label pct" "track reset";row-gap:6px;column-gap:10px;min-height:0;padding-bottom:var(--sp-1);align-items:center}
+  .meter-label{grid-area:label;white-space:nowrap}
+  .meter-pct{grid-area:pct;min-width:44px;justify-self:end}
+  .meter-track{grid-area:track;min-width:0}
+  .meter-reset{grid-area:reset;justify-self:end;font-size:var(--fs-sm);white-space:nowrap;overflow:visible;text-overflow:clip}
+  .meters{gap:var(--sp-2)}
+  .kv-v{font-size:var(--fs-md)}
+  .spend-cell{padding-right:var(--sp-2)}
+  .spend-cell + .spend-cell{padding-left:var(--sp-3)}
+  .settings{width:100%;border-left:0}
+  .ds-balance{font-size:24px}
+  .card-foot{font-size:var(--fs-xs)}
+  .page-foot{margin-top:var(--sp-4)}
+}
+@media (max-width:379px){
+  .chip-plan{display:none}
+  .stale-suffix{display:none}
+}
+@media (prefers-reduced-motion: reduce){
+  *{animation:none!important;transition:none!important}
+  .spinner{display:none!important}
+}
+
+/* ---------- skeleton (first load, no cache) ---------- */
+.skel{display:flex;flex-direction:column;gap:var(--sp-3);margin-top:var(--sp-4)}
+.skel-card{background:var(--surface);border:1px solid var(--line);border-radius:var(--r-md);padding:var(--sp-3);display:flex;flex-direction:column;gap:var(--sp-2)}
+.skel-line{height:8px;background:var(--surface-2);border-radius:var(--r-sm)}
+.skel-line.is-short{width:42%}
+.skel-line.is-mid{width:72%}
+
+/* ---------- banner tones ---------- */
+.banner.is-warn{border-color:var(--warn);color:var(--warn)}
+.banner.is-crit{border-color:var(--crit);color:var(--crit)}
+
+/* ---------- cold-failure empty state (first request failed, nothing cached) ---------- */
+.empty-state{margin:var(--sp-4) 0 0;padding:var(--sp-5) var(--sp-4);background:var(--surface);border:1px solid var(--line);border-radius:var(--r-md);display:flex;flex-direction:column;align-items:center;gap:var(--sp-2);text-align:center}
+.empty-title{margin:0;font-size:var(--fs-lg);font-weight:600;color:var(--fg)}
+.empty-sub{margin:0;font-size:var(--fs-sm);color:var(--fg-muted)}
+</style>
 </head>
+
 <body>
-  <div class="container">
-    <!-- Header Card -->
-    <div class="header-card">
-      <div class="brand-section">
-        <div class="brand-icon">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-            <polyline points="16 18 22 12 16 6"></polyline>
-            <polyline points="8 6 2 12 8 18"></polyline>
-          </svg>
-        </div>
-        <div>
-          <div class="brand-title">
-            用量配额
-            <span class="version-tag">v0.6.0</span>
-          </div>
-        </div>
+<div class="app">
+  <header class="page-head">
+    <div class="brand">
+      <svg class="mark" width="24" height="24" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+        <path d="M12 2.6 21.4 12 12 21.4 2.6 12Z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"></path>
+        <path d="M12 8.4 15.6 12 12 15.6 8.4 12Z" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round" opacity=".5"></path>
+      </svg>
+      <span class="brand-title">用量配额</span>
+      <span class="chip-version">v0.6.1</span>
+    </div>
+    <span class="updated" id="lastUpdated" aria-live="polite"></span>
+    <div class="head-tools">
+      <label class="sr-only" for="autoRefresh">自动刷新间隔</label>
+      <div class="select-wrap">
+        <select id="autoRefresh" title="自动刷新间隔">
+          <option value="off">关闭</option>
+          <option value="30">30 秒</option>
+          <option value="60">1 分钟</option>
+          <option value="300" selected>5 分钟</option>
+          <option value="900">15 分钟</option>
+        </select>
       </div>
-
-      <div class="action-group">
-        <button id="btnSettings" class="btn" title="配置选项">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-            <circle cx="12" cy="12" r="3"></circle>
-            <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"></path>
-          </svg>
-        </button>
-
-        <button id="btnRefresh" class="btn btn-primary">
-          <svg id="refreshIcon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-            <polyline points="23 4 23 10 17 10"></polyline>
-            <polyline points="1 20 1 14 7 14"></polyline>
-            <path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"></path>
-          </svg>
-          刷新
-        </button>
-      </div>
+      <button type="button" class="btn btn-primary" id="btnRefresh">
+        <span class="spinner" aria-hidden="true"></span><span id="btnRefreshLabel">刷新</span>
+      </button>
+      <button type="button" class="btn-icon" id="btnSettings" aria-label="设置" title="设置">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
+          <circle cx="12" cy="12" r="3"></circle>
+          <path d="M19.4 15a1.7 1.7 0 0 0 .34 1.87l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.7 1.7 0 0 0-1.87-.34 1.7 1.7 0 0 0-1 1.56V21a2 2 0 1 1-4 0v-.07a1.7 1.7 0 0 0-1.1-1.56 1.7 1.7 0 0 0-1.87.34l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.7 1.7 0 0 0 4.6 15a1.7 1.7 0 0 0-1.56-1H3a2 2 0 1 1 0-4h.07A1.7 1.7 0 0 0 4.6 8.9a1.7 1.7 0 0 0-.34-1.87l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.7 1.7 0 0 0 9 4.6 1.7 1.7 0 0 0 10 3.04V3a2 2 0 1 1 4 0v.07a1.7 1.7 0 0 0 1 1.56 1.7 1.7 0 0 0 1.87-.34l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.7 1.7 0 0 0-.34 1.87V9a1.7 1.7 0 0 0 1.56 1H21a2 2 0 1 1 0 4h-.07a1.7 1.7 0 0 0-1.53 1z"></path>
+        </svg>
+      </button>
     </div>
+  </header>
 
-    <!-- Tab Bar: All is the default tab (no hash) -->
-    <div id="tabBar" class="tab-bar">
-      <button type="button" class="tab-btn active" data-tab="all">All</button>
-      <button type="button" class="tab-btn" data-tab="commandcode">Command Code</button>
-      <button type="button" class="tab-btn" data-tab="opencode">OpenCode Go</button>
-      <button type="button" class="tab-btn" data-tab="deepseek">DeepSeek 官方</button>
-    </div>
-
-    <!-- Alert Message -->
-    <div id="alertBox" class="alert alert-danger">
-      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"></circle><line x1="12" y1="8" x2="12" y2="12"></line><line x1="12" y1="16" x2="12.01" y2="16"></line></svg>
-      <span id="alertMsg">加载失败</span>
-    </div>
-
-    <!-- Settings Drawer -->
-    <div id="settingsDrawer" class="settings-drawer">
-      <div class="drawer-title">
-        <span>诊断与访问配置</span>
-        <button id="btnCloseSettings" class="btn" style="padding:4px 8px;">关闭</button>
-      </div>
-      <div class="form-grid">
-        <div class="form-group">
-          <label for="inputMgmtKey">CLIProxyAPI 管理密钥 (Management Key)</label>
-          <input type="password" id="inputMgmtKey" class="form-control" placeholder="留空则自动从浏览器 localStorage 探测" />
-        </div>
-        <div class="form-group">
-          <label for="inputSessionToken">Command Code 会话 Token (Session Token 测试)</label>
-          <input type="password" id="inputSessionToken" class="form-control" placeholder="覆盖测试: __Secure-commandcode_prod_.session_token" />
-        </div>
-      </div>
-      <div class="form-grid three">
-        <div class="form-group">
-          <label for="inputCommandCodeKeys">Command Code Keys</label>
-          <textarea id="inputCommandCodeKeys" class="form-control" rows="3" placeholder="每行一个 user_..."></textarea>
-          <span class="form-hint">每行一个 key；仅当次请求生效，不持久化</span>
-        </div>
-        <div class="form-group">
-          <label for="inputOpenCodeKeys">OpenCode Go Keys</label>
-          <textarea id="inputOpenCodeKeys" class="form-control" rows="3" placeholder="每行一个 oc_sk_..."></textarea>
-          <span class="form-hint">每行一个 key；仅当次请求生效，不持久化</span>
-        </div>
-        <div class="form-group">
-          <label for="inputDeepSeekKeys">DeepSeek Keys</label>
-          <textarea id="inputDeepSeekKeys" class="form-control" rows="3" placeholder="每行一个 sk-..."></textarea>
-          <span class="form-hint">每行一个 key；仅当次请求生效，不持久化</span>
-        </div>
-      </div>
-      <div style="margin-top: 14px; display: flex; justify-content: flex-end; gap: 10px;">
-        <button id="btnSaveConfig" class="btn btn-primary">保存并重新获取用量</button>
-      </div>
-    </div>
-
-    <!-- Tab: All — plain text heading per provider, then each account's own card -->
-    <div id="sectionAll" class="tab-section active">
-      <div class="provider-head">Command Code</div>
-      <div id="allErrorCommandcode" class="err-line"></div>
-      <div id="allBodyCommandcode" class="acct-list">尚未加载</div>
-
-      <div class="provider-head">OpenCode Go</div>
-      <div id="allErrorOpencode" class="err-line"></div>
-      <div id="allBodyOpencode" class="acct-list">尚未加载</div>
-
-      <div class="provider-head">DeepSeek 官方</div>
-      <div id="allErrorDeepseek" class="err-line"></div>
-      <div id="allBodyDeepseek" class="acct-list">尚未加载</div>
-    </div>
-
-    <!-- Tab: Command Code -->
-    <div id="sectionCommandcode" class="tab-section">
-      <div id="ccError" class="err-line"></div>
-      <div id="ccAccounts" class="acct-list">尚未加载</div>
-    </div>
-
-    <!-- Tab: OpenCode Go -->
-    <div id="sectionOpencode" class="tab-section">
-      <div id="ocError" class="err-line"></div>
-      <div id="ocAccounts" class="acct-list">尚未加载</div>
-    </div>
-
-    <!-- Tab: DeepSeek 官方 -->
-    <div id="sectionDeepseek" class="tab-section">
-      <div id="dsError" class="err-line"></div>
-      <div id="dsAccounts" class="acct-list">尚未加载</div>
-    </div>
-
-    <!-- Footer Status -->
-    <div class="footer-bar">
-      <div>最后同步时间: <span id="lastUpdated">-</span></div>
-      <div>数据源: Command Code · OpenCode Go · DeepSeek 官方</div>
-    </div>
+  <div class="banner" id="banner" role="alert" hidden>
+    <span class="banner-text" id="bannerText"></span>
+    <button type="button" class="btn" id="bannerAction">打开设置</button>
+    <button type="button" class="btn-icon" id="bannerClose" aria-label="关闭提示">×</button>
   </div>
 
-  <script>
-    (function () {
-      "use strict";
+  <div class="tabs" role="tablist" aria-label="用量视图" id="tabBar">
+    <button type="button" class="tab" role="tab" id="tab-all" aria-selected="true" aria-controls="panel-all" tabindex="0" data-tab="all">总览</button>
+    <button type="button" class="tab" role="tab" id="tab-commandcode" aria-selected="false" aria-controls="panel-commandcode" tabindex="-1" data-tab="commandcode">Command Code</button>
+    <button type="button" class="tab" role="tab" id="tab-opencode" aria-selected="false" aria-controls="panel-opencode" tabindex="-1" data-tab="opencode">OpenCode Go</button>
+    <button type="button" class="tab" role="tab" id="tab-deepseek" aria-selected="false" aria-controls="panel-deepseek" tabindex="-1" data-tab="deepseek">DeepSeek 官方</button>
+  </div>
 
-      const ALL_ENDPOINT = "/v0/management/plugins/commandcode/all";
+  <main>
+    <div class="skel" id="skeleton" aria-busy="true" hidden>
+      <div class="skel-card"><div class="skel-line is-short"></div><div class="skel-line"></div><div class="skel-line is-mid"></div></div>
+      <div class="skel-card"><div class="skel-line is-short"></div><div class="skel-line"></div><div class="skel-line is-mid"></div></div>
+    </div>
+    <div class="empty-state" id="emptyState" hidden>
+      <p class="empty-title">无法获取用量数据</p>
+      <p class="empty-sub" id="emptySub"></p>
+      <button type="button" class="btn btn-primary" id="emptyRetry">重试</button>
+    </div>
+    <section class="panel" id="panel-all" role="tabpanel" aria-labelledby="tab-all">
+      <div class="provider" data-provider="commandcode">
+        <h2 class="prov-title">Command Code</h2>
+        <div class="grid" id="ccAccounts"></div>
+      </div>
+      <div class="provider" data-provider="opencode">
+        <h2 class="prov-title">OpenCode Go</h2>
+        <div class="grid" id="ocAccounts"></div>
+      </div>
+      <div class="provider" data-provider="deepseek">
+        <h2 class="prov-title">DeepSeek 官方</h2>
+        <div class="grid" id="dsAccounts"></div>
+      </div>
+    </section>
+    <section class="panel" id="panel-commandcode" role="tabpanel" aria-labelledby="tab-commandcode" hidden>
+      <div class="provider" data-provider="commandcode">
+        <div class="grid" id="tabCCAccounts"></div>
+      </div>
+    </section>
+    <section class="panel" id="panel-opencode" role="tabpanel" aria-labelledby="tab-opencode" hidden>
+      <div class="provider" data-provider="opencode">
+        <div class="grid" id="tabOCAccounts"></div>
+      </div>
+    </section>
+    <section class="panel" id="panel-deepseek" role="tabpanel" aria-labelledby="tab-deepseek" hidden>
+      <div class="provider" data-provider="deepseek">
+        <div class="grid" id="tabDSAccounts"></div>
+      </div>
+    </section>
+  </main>
 
-      // Elements
-      const btnRefresh = document.getElementById("btnRefresh");
-      const refreshIcon = document.getElementById("refreshIcon");
-      const btnSettings = document.getElementById("btnSettings");
-      const btnCloseSettings = document.getElementById("btnCloseSettings");
-      const btnSaveConfig = document.getElementById("btnSaveConfig");
-      const tabBar = document.getElementById("tabBar");
-      const settingsDrawer = document.getElementById("settingsDrawer");
-      const inputMgmtKey = document.getElementById("inputMgmtKey");
-      const inputSessionToken = document.getElementById("inputSessionToken");
-      const inputCommandCodeKeys = document.getElementById("inputCommandCodeKeys");
-      const inputOpenCodeKeys = document.getElementById("inputOpenCodeKeys");
-      const inputDeepSeekKeys = document.getElementById("inputDeepSeekKeys");
-      const alertBox = document.getElementById("alertBox");
-      const alertMsg = document.getElementById("alertMsg");
-      const lastUpdated = document.getElementById("lastUpdated");
+  <footer class="page-foot">
+    <span id="sourceLine">数据源：Command Code · OpenCode Go · DeepSeek 官方 · DeepSeek 余额每 5 分钟采样</span>
+    <span>管理密钥仅存于本机浏览器</span>
+  </footer>
+</div>
 
-      // One section per tab
-      const sectionAll = document.getElementById("sectionAll");
-      const sectionCommandcode = document.getElementById("sectionCommandcode");
-      const sectionOpencode = document.getElementById("sectionOpencode");
-      const sectionDeepseek = document.getElementById("sectionDeepseek");
+<div class="scrim" id="scrim" hidden></div>
+<aside class="settings" id="settings" role="dialog" aria-modal="true" aria-labelledby="settingsTitle" aria-hidden="true">
+  <div class="settings-head">
+    <h2 id="settingsTitle">设置</h2>
+    <button type="button" class="btn-icon" id="btnCloseSettings" aria-label="关闭设置">×</button>
+  </div>
+  <div class="settings-body">
+    <section class="set-group">
+      <h3>管理密钥</h3>
+      <label for="mgmtKey">Management Key</label>
+      <div class="key-row">
+        <input id="mgmtKey" type="password" autocomplete="off" spellcheck="false" placeholder="粘贴 CLIProxyAPI 管理密钥">
+        <button type="button" class="btn" id="btnToggleKey" aria-pressed="false">显示</button>
+      </div>
+      <p class="hint">用于调用 /all 接口；只保存在本机浏览器 localStorage，不写入插件配置。</p>
+      <button type="button" class="btn btn-primary w-full" id="btnSaveKey">保存并刷新</button>
+    </section>
+    <section class="set-group">
+      <h3>临时覆盖凭据</h3>
+      <p class="hint">仅本次刷新生效，不写入插件配置。</p>
+      <label for="ccKeys">Command Code API keys（每行一个）</label>
+      <textarea id="ccKeys" rows="2" spellcheck="false"></textarea>
+      <label for="ocKeys">OpenCode Go API keys（每行一个）</label>
+      <textarea id="ocKeys" rows="2" spellcheck="false"></textarea>
+      <label for="dsKeys">DeepSeek API keys（每行一个）</label>
+      <textarea id="dsKeys" rows="2" spellcheck="false"></textarea>
+    </section>
+    <section class="set-group">
+      <details>
+        <summary>旧版会话令牌</summary>
+        <div class="set-group">
+          <p class="hint">兼容旧配置，会过期；优先使用管理密钥。</p>
+          <label for="sessionToken">Session Token</label>
+          <input id="sessionToken" type="password" autocomplete="off" spellcheck="false">
+        </div>
+      </details>
+    </section>
+  </div>
+</aside>
 
-      // Per-provider card containers + inline error lines (tab view and All tab)
-      const ccAccounts = document.getElementById("ccAccounts");
-      const ccError = document.getElementById("ccError");
-      const ocAccounts = document.getElementById("ocAccounts");
-      const ocError = document.getElementById("ocError");
-      const dsAccounts = document.getElementById("dsAccounts");
-      const dsError = document.getElementById("dsError");
 
-      const allBodyCommandcode = document.getElementById("allBodyCommandcode");
-      const allErrorCommandcode = document.getElementById("allErrorCommandcode");
-      const allBodyOpencode = document.getElementById("allBodyOpencode");
-      const allErrorOpencode = document.getElementById("allErrorOpencode");
-      const allBodyDeepseek = document.getElementById("allBodyDeepseek");
-      const allErrorDeepseek = document.getElementById("allErrorDeepseek");
+<script>
+(function () {
+  "use strict";
 
-      const TABS = ["all", "commandcode", "opencode", "deepseek"];
+  const ALL_ENDPOINT = "/v0/management/plugins/commandcode/all";
+  const CACHE_KEY = "quota_last_all";
+  const MGMT_KEYS = ["management_key", "managementKey", "cpa_management_key", "token"];
+  const STALE_MS = 5 * 60 * 1000;
+  const TABS = ["all", "commandcode", "opencode", "deepseek"];
+  const PROVIDERS = [
+    { id: "commandcode", name: "Command Code", gridId: "ccAccounts", tabGridId: "tabCCAccounts", keys: "commandcode_api_keys" },
+    { id: "opencode", name: "OpenCode Go", gridId: "ocAccounts", tabGridId: "tabOCAccounts", keys: "opencode_api_keys" },
+    { id: "deepseek", name: "DeepSeek 官方", gridId: "dsAccounts", tabGridId: "tabDSAccounts", keys: "deepseek_api_keys" }
+  ];
+  const WINDOW_DEFS = [
+    { key: "rolling_5h", label: "5 小时", dur: 5 * 3600 },
+    { key: "weekly", label: "每周", dur: 7 * 86400 },
+    { key: "monthly", label: "每月", dur: 0 }
+  ];
+  const STATE_META = {
+    online: { text: "正常", tone: "ok" },
+    warning: { text: "接近上限", tone: "warn" },
+    exceeded: { text: "已达上限", tone: "crit" },
+    exhausted: { text: "余额用尽", tone: "crit" },
+    disabled: { text: "已停用", tone: "dim" },
+    offline: { text: "离线", tone: "dim" },
+    error: { text: "查询失败", tone: "crit" }
+  };
 
-      const SECTION_BY_TAB = {
-        all: sectionAll,
-        commandcode: sectionCommandcode,
-        opencode: sectionOpencode,
-        deepseek: sectionDeepseek
-      };
+  const EMPTY_CAUSE_AUTH = "请检查管理密钥后重试";
+  const EMPTY_CAUSE_OTHER = "网络或响应解析失败";
 
-      // Each provider renders into its own tab container and into the All tab;
-      // accounts are concatenated, never wrapped in a shared box.
-      const PROVIDER_SLOTS = {
-        commandcode: { tab: ccAccounts, tabErr: ccError, all: allBodyCommandcode, allErr: allErrorCommandcode },
-        opencode: { tab: ocAccounts, tabErr: ocError, all: allBodyOpencode, allErr: allErrorOpencode },
-        deepseek: { tab: dsAccounts, tabErr: dsError, all: allBodyDeepseek, allErr: allErrorDeepseek }
-      };
+  /* Countdown nodes are re-collected on every render; one 1s interval walks
+     this map (textContent only, absolute time lives in title). */
+  const timers = new Map();
+  const app = {
+    tab: "all",
+    payload: null,
+    updatedMs: 0,
+    busy: false,
+    failed: false,
+    cached: false,
+    coldFailed: false,
+    coldCause: "",
+    autoRefresh: 300
+  };
 
-      // Uniform window order for commandcode and opencode
-      const WINDOW_DEFS = [
-        { name: "Rolling 5h", key: "rolling_5h" },
-        { name: "Weekly", key: "weekly" },
-        { name: "Monthly", key: "monthly" }
-      ];
+  let autoTimer = null;
+  let bannerMode = "settings";
+  let btnRefresh = null;
+  let btnRefreshLabel = null;
+  let settingsEl = null;
+  let scrimEl = null;
+  let lastFocus = null;
+  let btnSettingsEl = null;
 
-      // Per-account chip text: one chip per card, derived from that account only
-      const STATE_CHIPS = {
-        online: { cls: "online", text: "正常" },
-        warning: { cls: "warning", text: "紧张" },
-        exceeded: { cls: "exceeded", text: "超限" },
-        exhausted: { cls: "exceeded", text: "已耗尽" },
-        disabled: { cls: "warning", text: "已停用" },
-        offline: { cls: "exceeded", text: "离线" },
-        error: { cls: "exceeded", text: "查询失败" }
-      };
+  /* ---------- time ----------
+     Every stamp the page prints is local wall clock time; countdowns and the
+     header age are derived from Date.now() so the page stays truthful without
+     any server-side clock. */
+  function pad(n) { return n < 10 ? "0" + n : String(n); }
+  function nowMs() { return Date.now(); }
+  function parseTime(v) {
+    if (v === null || v === undefined || v === "") return null;
+    const t = Date.parse(String(v));
+    return isNaN(t) ? null : t;
+  }
+  function fmtHM(ms) {
+    const d = new Date(ms);
+    return pad(d.getHours()) + ":" + pad(d.getMinutes());
+  }
+  function fmtHMS(ms) {
+    const d = new Date(ms);
+    return fmtHM(ms) + ":" + pad(d.getSeconds());
+  }
+  function fmtDay(ms) {
+    const d = new Date(ms);
+    return pad(d.getMonth() + 1) + "-" + pad(d.getDate());
+  }
+  function fmtShort(ms) { return fmtDay(ms) + " " + fmtHM(ms); }
+  /* Absolute local wall clock for titles (DESIGN 4.3: 2026-12-10 23:28). */
+  function fmtAbs(ms) {
+    const d = new Date(ms);
+    return d.getFullYear() + "-" + pad(d.getMonth() + 1) + "-" + pad(d.getDate()) + " " + pad(d.getHours()) + ":" + pad(d.getMinutes());
+  }
+  /* Local MM-DD HH:MM for the DeepSeek coverage copy (DESIGN 4.4: 12-10 20:25). */
+  function fmtShortLocal(ms) {
+    const d = new Date(ms);
+    return pad(d.getMonth() + 1) + "-" + pad(d.getDate()) + " " + pad(d.getHours()) + ":" + pad(d.getMinutes());
+  }
+  function sameDay(a, b) {
+    const x = new Date(a);
+    const y = new Date(b);
+    return x.getFullYear() === y.getFullYear() && x.getMonth() === y.getMonth() && x.getDate() === y.getDate();
+  }
+  function fmtNoteTime(ms) { return sameDay(ms, nowMs()) ? fmtHM(ms) : fmtShort(ms); }
+  function agoText(ms) {
+    const diff = nowMs() - ms;
+    if (!isFinite(diff) || diff < 5000) return "刚刚";
+    if (diff < 60000) return Math.floor(diff / 1000) + " 秒前";
+    if (diff < 3600000) return Math.floor(diff / 60000) + " 分钟前";
+    if (diff < 86400000) return Math.floor(diff / 3600000) + " 小时前";
+    return Math.floor(diff / 86400000) + " 天前";
+  }
+  function countdownText(left) {
+    if (!isFinite(left) || left <= 0) return "已可重置";
+    const day = 86400000;
+    const hour = 3600000;
+    const min = 60000;
+    const d = Math.floor(left / day);
+    const h = Math.floor((left % day) / hour);
+    const m = Math.floor((left % hour) / min);
+    if (d > 0) return d + "天" + (h > 0 ? h + "小时" : "") + "后";
+    if (h > 0) return h + "小时" + (m > 0 ? m + "分" : "") + "后";
+    if (m > 0) return m + "分钟后";
+    return Math.ceil(left / 1000) + "秒后";
+  }
+  function targetOf(win, asOf) {
+    if (!win) return null;
+    const at = parseTime(win.reset_at);
+    if (at !== null) return at;
+    const secs = Number(win.reset_in_seconds);
+    if (isFinite(secs) && secs > 0) return (asOf !== null ? asOf : nowMs()) + secs * 1000;
+    return null;
+  }
 
-      function pad(n) {
-        return n < 10 ? "0" + n : String(n);
+  /* ---------- formatting ---------- */
+  function round1(n) { return Math.round((n + Number.EPSILON) * 10) / 10; }
+  /* Always one decimal below 100 (6.6% / 33.9% / 49.0%), 100.0% at the cap. */
+  function fmtPercent(pct) {
+    if (pct === null) return "—";
+    return round1(pct).toFixed(1) + "%";
+  }
+  function numText(v) {
+    if (v === null || v === undefined || v === "") return null;
+    const n = Number(v);
+    return isFinite(n) ? n.toFixed(2) : String(v);
+  }
+  function fmtUSD(v) {
+    const s = numText(v);
+    return s === null ? "-" : "$" + s;
+  }
+  function fmtMoney(sym, v) {
+    const s = numText(v);
+    return s === null ? "-" : (sym || "") + s;
+  }
+  function clampPct(v) {
+    if (v === null || v === undefined || v === "") return null;
+    const n = Number(v);
+    if (!isFinite(n)) return null;
+    return Math.min(100, Math.max(0, n));
+  }
+  function toneOfPct(pct, exceeded) {
+    if (exceeded || (pct !== null && pct >= 100)) return "crit";
+    if (pct !== null && pct >= 80) return "warn";
+    return "ok";
+  }
+
+  /* ---------- DOM helpers ---------- */
+  function h(tag, cls, text) {
+    const n = document.createElement(tag);
+    if (cls) n.className = cls;
+    if (text !== undefined && text !== null) n.textContent = text;
+    return n;
+  }
+  function chip(text, tone) {
+    const c = h("span", "chip tone-" + tone);
+    c.appendChild(h("span", "chip-dot"));
+    c.appendChild(h("span", "chip-text", text));
+    return c;
+  }
+  function kv(label, value, cls) {
+    const row = h("div", "kv" + (cls ? " " + cls : ""));
+    row.appendChild(h("span", "kv-k", label));
+    row.appendChild(h("span", "kv-v", value));
+    return row;
+  }
+
+  /* ---------- components ---------- */
+  function meterRow(def, win, asOf) {
+    const pct = clampPct(win.percent);
+    const exceeded = win.exceeded === true || win.status === "exceeded" || win.status === "rate-limited";
+    const tone = toneOfPct(pct, exceeded);
+    const target = targetOf(win, asOf);
+    /* Time-progress marker only: needs a known window duration and a sane
+       reset_in_seconds inside (0, duration]. Out-of-range values are skipped. */
+    const secs = Number(win.reset_in_seconds);
+    let elapsed = null;
+    if (def.dur && isFinite(secs) && secs > 0 && secs <= def.dur) {
+      elapsed = Math.min(100, Math.max(0, (1 - secs / def.dur) * 100));
+    }
+
+    const row = h("div", "meter");
+    row.appendChild(h("span", "meter-label", def.label));
+
+    const track = h("div", "meter-track");
+    const fill = h("div", "meter-fill bfill-" + tone);
+    fill.style.width = (pct === null ? 0 : pct) + "%";
+    track.appendChild(fill);
+    if (elapsed !== null) {
+      const mark = h("span", "meter-now");
+      mark.style.left = elapsed.toFixed(2) + "%";
+      track.appendChild(mark);
+      const verdict = pct === null ? "" : (pct > elapsed + 2 ? "（消耗快于时间）" : "（消耗慢于时间）");
+      track.title = "额度 " + fmtPercent(pct) + " · 时间已过 " + Math.round(elapsed) + "%" + verdict;
+    }
+    row.appendChild(track);
+
+    row.appendChild(h("span", "meter-pct tone-" + tone, fmtPercent(pct)));
+
+    const reset = h("span", "meter-reset");
+    if (target !== null) {
+      reset.textContent = countdownText(target - nowMs());
+      reset.title = fmtAbs(target);
+      reset.setAttribute("aria-hidden", "true");
+      timers.set(reset, target);
+    } else {
+      reset.textContent = "—";
+    }
+    row.appendChild(reset);
+    return row;
+  }
+
+  function windowMeters(account) {
+    const wrap = h("div", "meters");
+    const asOf = parseTime(account.as_of);
+    for (let i = 0; i < WINDOW_DEFS.length; i++) {
+      const def = WINDOW_DEFS[i];
+      const win = account.windows ? account.windows[def.key] : null;
+      if (win) wrap.appendChild(meterRow(def, win, asOf));
+    }
+    return wrap;
+  }
+
+  /* One source for the runway copy and its title; coverage is never repeated
+     in the meta line unless the runway is not history-based. */
+  function runwayInfo(spend, state) {
+    const days = spend && typeof spend.runs_out_days === "number" ? spend.runs_out_days : null;
+    if (days !== null && days > 0) {
+      const at = spend ? parseTime(spend.runs_out_at) : null;
+      const title = at === null ? "" : fmtAbs(at);
+      if (days >= 365) return { text: "365天以上用尽", title: title };
+      let d = Math.floor(days);
+      let hh = Math.round((days - d) * 24);
+      if (hh >= 24) { d = d + 1; hh = 0; }
+      if (d > 0) return { text: "预计 " + d + "天" + (hh > 0 ? hh + "小时" : "") + "后用尽", title: title };
+      if (hh > 0) return { text: "预计 " + hh + "小时后用尽", title: title };
+      return { text: "预计 1 小时内用尽", title: title };
+    }
+    if (state === "exhausted") return { text: "余额已用尽", title: "" };
+    if (state === "disabled") return { text: "—", title: "" };
+    const covered = spend ? parseTime(spend.covered_since) : null;
+    if (covered !== null) return { text: "历史不足", title: "采样点不足，覆盖自 " + fmtAbs(covered) };
+    return { text: "历史不足", title: "" };
+  }
+
+  function spendMeta(spend) {
+    if (!spend) return "";
+    const parts = [];
+    const sym = spend.symbol || "";
+    if (spend.per_day !== undefined && spend.per_day !== null && spend.per_day !== "") {
+      parts.push("日均 " + fmtMoney(sym, spend.per_day) + "/天");
+    }
+    if (typeof spend.points === "number") parts.push(spend.points + " 个采样点");
+    const covered = parseTime(spend.covered_since);
+    if (spend.complete === false && covered !== null) parts.push("覆盖自 " + fmtShortLocal(covered));
+    if (spend.topup_seen === true) parts.push("期间有充值");
+    return parts.join(" · ");
+  }
+
+  function deepseekBody(account) {
+    const body = h("div", "ds");
+    const bal = account.balance || {};
+    const spend = account.spend || null;
+    const entries = Array.isArray(bal.entries) ? bal.entries : [];
+    let primary = null;
+    for (let i = 0; i < entries.length; i++) {
+      if (entries[i] && entries[i].currency === bal.primary_currency) { primary = entries[i]; break; }
+    }
+    if (!primary && entries.length > 0) primary = entries[0];
+    const sym = (spend && spend.symbol) || (primary && primary.symbol) || "";
+
+    const hero = h("div", "ds-hero");
+    hero.appendChild(h("div", "ds-balance", primary ? fmtMoney(primary.symbol, primary.total) : "—"));
+    const info = runwayInfo(spend, stateOf(account));
+    const runway = h("div", "ds-runway", info.text);
+    if (info.title) runway.title = info.title;
+    hero.appendChild(runway);
+    body.appendChild(hero);
+
+    if (entries.length > 1) {
+      const chunks = [];
+      for (let i = 0; i < entries.length; i++) {
+        chunks.push((entries[i].currency || "") + " " + fmtMoney(entries[i].symbol, entries[i].total));
       }
+      body.appendChild(h("div", "ds-cur-line", chunks.join(" · ")));
+    }
+    if (primary) {
+      body.appendChild(h("div", "ds-sub",
+        "充值 " + fmtMoney(primary.symbol, primary.topped_up) +
+        " · 赠送 " + fmtMoney(primary.symbol, primary.granted) +
+        " · 主币种 " + (bal.primary_currency || primary.currency || "")));
+    }
 
-      function esc(s) {
-        return String(s === null || s === undefined ? "" : s)
-          .replace(/&/g, "&amp;")
-          .replace(/</g, "&lt;")
-          .replace(/>/g, "&gt;")
-          .replace(/"/g, "&quot;");
+    const spendGrid = h("div", "ds-spend");
+    spendGrid.appendChild(kv("今日", fmtMoney(sym, spend ? spend.today : null), "spend-cell"));
+    spendGrid.appendChild(kv("近 7 天", fmtMoney(sym, spend ? spend.last_7d : null), "spend-cell"));
+    spendGrid.appendChild(kv("近 30 天", fmtMoney(sym, spend ? spend.last_30d : null), "spend-cell"));
+    body.appendChild(spendGrid);
+
+    const meta = spendMeta(spend);
+    if (meta) body.appendChild(h("div", "ds-meta", meta));
+    return body;
+  }
+
+  function chipFor(account, state) {
+    if (state === "error" && Number(account.status_code) === 401) return { text: "凭据无效", tone: "crit" };
+    return STATE_META[state] || STATE_META.error;
+  }
+
+  function noteFor(provider, account, state) {
+    if (state === "offline") {
+      const parts = [];
+      if (account.status_code) parts.push("上游 " + account.status_code);
+      const last = parseTime(account.last_success) !== null ? parseTime(account.last_success) : parseTime(account.as_of);
+      if (last !== null) parts.push("最近成功 " + fmtNoteTime(last) + "（" + agoText(last) + "）");
+      return parts.length > 0 ? parts.join(" · ") : "离线";
+    }
+    if (state === "error") {
+      if (Number(account.status_code) === 401) return "检查 " + provider.keys + " 或移除该凭据";
+      if (account.status_code) {
+        const parts = ["上游 " + account.status_code];
+        const last = parseTime(account.last_success) !== null ? parseTime(account.last_success) : parseTime(account.as_of);
+        if (last !== null) parts.push("最近成功 " + fmtNoteTime(last) + "（" + agoText(last) + "）");
+        return parts.join(" · ");
       }
+      return "本地未配置凭据";
+    }
+    if (state === "disabled") return "上游标记不可用";
+    if (state === "exhausted") {
+      return account.balance && account.balance.available === false ? "账户已停用" : "";
+    }
+    /* exceeded speaks through the chip and the meters: the old
+       "N 天后重置" note double-printed the monthly countdown. Notes stay for
+       the states that render no meters at all. */
+    return "";
+  }
 
-      function getStoredManagementKey() {
-        if (inputMgmtKey.value.trim()) {
-          return inputMgmtKey.value.trim();
-        }
-        const keys = ["management_key", "managementKey", "cpa_management_key", "token"];
-        for (let i = 0; i < keys.length; i++) {
-          const val = localStorage.getItem(keys[i]);
-          if (val && val.trim()) {
-            return val.trim();
-          }
-        }
-        return "";
-      }
+  function stateOf(account) {
+    if (account.state) return String(account.state);
+    return account.ok ? "online" : "error";
+  }
 
-      function showAlert(message, isWarning) {
-        alertMsg.textContent = message;
-        alertBox.className = isWarning ? "alert alert-warning show" : "alert alert-danger show";
-      }
+  function creditsFooter(account) {
+    const monthly = account.windows && account.windows.monthly ? account.windows.monthly : null;
+    const credits = account.credits || null;
+    if (!monthly && !credits) return null;
+    const foot = h("div", "card-foot");
+    foot.appendChild(h("span", "card-foot-left",
+      "已用 " + fmtUSD(monthly ? monthly.used : null) +
+      " · 总额 " + fmtUSD(monthly ? monthly.cap : null)));
+    foot.appendChild(h("span", "card-foot-right", "可用 " + fmtUSD(credits ? credits.available : null)));
+    return foot;
+  }
 
-      function hideAlert() {
-        alertBox.className = "alert";
-      }
+  function cardForAccount(provider, account) {
+    const acc = account || {};
+    const state = stateOf(acc);
+    const meta = chipFor(acc, state);
+    const down = state === "offline" || state === "error";
+    const card = h("article", "card");
+    if (state === "disabled") card.classList.add("is-dim");
+    if (down) card.classList.add("is-down");
 
-      function splitKeys(text) {
-        const raw = String(text === null || text === undefined ? "" : text).split("\n");
-        const out = [];
-        for (let i = 0; i < raw.length; i++) {
-          const v = raw[i].trim();
-          if (v) {
-            out.push(v);
-          }
-        }
-        return out;
-      }
+    const head = h("div", "card-head");
+    head.appendChild(h("span", "dot tone-" + meta.tone));
+    const keyId = acc.key_id ? String(acc.key_id) : "";
+    const labelText = acc.label ? String(acc.label) : (keyId || "-");
+    const label = h("span", "card-label", labelText);
+    label.title = labelText;
+    head.appendChild(label);
+    const plan = acc.plan;
+    if (provider.id === "commandcode" && plan && (plan.name || plan.code)) {
+      head.appendChild(h("span", "chip-plan", plan.name || plan.code));
+    }
+    const stateChip = chip(meta.text, meta.tone);
+    stateChip.classList.add("chip-state");
+    head.appendChild(stateChip);
+    card.appendChild(head);
 
-      // Returns a clamped number in [0,100], or null when missing/invalid.
-      // Missing data must never be rendered as 0.
-      function clampPercent(v) {
-        if (v === null || v === undefined || v === "") {
-          return null;
-        }
-        const n = Number(v);
-        if (!isFinite(n)) {
-          return null;
-        }
-        return Math.min(100, Math.max(0, n));
-      }
+    const asOf = parseTime(acc.as_of);
+    const stale = !down && asOf !== null && nowMs() - asOf > STALE_MS;
+    if ((keyId && keyId !== labelText) || stale) {
+      const sub = h("div", "card-sub");
+      if (keyId && keyId !== labelText) sub.appendChild(h("span", "card-sub-key", keyId));
+      if (stale) sub.appendChild(h("span", "stale-suffix", "· 数据 " + agoText(asOf)));
+      card.appendChild(sub);
+    }
 
-      // Unknown status values never error: only an explicit exceeded flag or
-      // status "exceeded", or percent >= 100, count as exceeded.
-      function levelOf(pct, isExceeded) {
-        if (isExceeded || (pct !== null && pct >= 100)) {
-          return "exceeded";
-        }
-        if (pct !== null && pct >= 80) {
-          return "warning";
-        }
-        return "online";
-      }
-
-      // Command Code amounts are denominated in USD; missing values render "-"
-      // (never "$0.00", which would fake real data).
-      function fmtUSD(v) {
-        if (v === null || v === undefined || v === "") {
-          return "-";
-        }
-        const n = Number(v);
-        if (!isFinite(n)) {
-          return esc(v);
-        }
-        return "$" + n.toFixed(2);
-      }
-
-      // DeepSeek money carries its own currency symbol from the contract
-      function fmtMoney(symbol, v) {
-        if (v === null || v === undefined || v === "") {
-          return "-";
-        }
-        const n = Number(v);
-        const num = isFinite(n) ? n.toFixed(2) : String(v);
-        return esc(symbol || "") + esc(num);
-      }
-
-      function fmtTime(iso) {
-        if (!iso) {
-          return "-";
-        }
-        const t = new Date(iso);
-        if (isNaN(t.getTime())) {
-          return "-";
-        }
-        const now = new Date();
-        const sameDay = t.getFullYear() === now.getFullYear() &&
-          t.getMonth() === now.getMonth() &&
-          t.getDate() === now.getDate();
-        const hms = pad(t.getHours()) + ":" + pad(t.getMinutes()) + ":" + pad(t.getSeconds());
-        if (sameDay) {
-          return hms;
-        }
-        return (t.getMonth() + 1) + "-" + pad(t.getDate()) + " " + hms;
-      }
-
-      function agoOf(iso) {
-        if (!iso) {
-          return "";
-        }
-        const t = new Date(iso);
-        if (isNaN(t.getTime())) {
-          return "";
-        }
-        const diff = Date.now() - t.getTime();
-        if (diff < 60000) {
-          return "刚刚";
-        }
-        const mins = Math.floor(diff / 60000);
-        if (mins < 60) {
-          return mins + " 分钟前";
-        }
-        const hours = Math.floor(mins / 60);
-        if (hours < 24) {
-          return hours + " 小时前";
-        }
-        return Math.floor(hours / 24) + " 天前";
-      }
-
-      function lastSuccessText(iso) {
-        if (!iso) {
-          return "";
-        }
-        const t = fmtTime(iso);
-        if (t === "-") {
-          return "";
-        }
-        const ago = agoOf(iso);
-        return t + (ago ? "（" + ago + "）" : "");
-      }
-
-      function formatCountdown(targetDate) {
-        if (!targetDate) {
-          return "-";
-        }
-        const diff = targetDate.getTime() - Date.now();
-        if (diff <= 0) {
-          return "已可重置";
-        }
-        const days = Math.floor(diff / (1000 * 60 * 60 * 24));
-        const hours = Math.floor((diff % (1000 * 60 * 60 * 24)) / (1000 * 60 * 60));
-        const minutes = Math.floor((diff % (1000 * 60 * 60)) / (1000 * 60));
-        const seconds = Math.floor((diff % (1000 * 60)) / 1000);
-        if (days > 0) {
-          return days + "天 " + pad(hours) + ":" + pad(minutes) + ":" + pad(seconds);
-        }
-        return pad(hours) + ":" + pad(minutes) + ":" + pad(seconds);
-      }
-
-      // Resolve one countdown element's target. data-reset-at wins; otherwise
-      // data-reset-secs is converted once and rewritten as data-reset-at so the
-      // countdown does not drift on every tick.
-      function resolveTarget(el) {
-        const at = el.getAttribute("data-reset-at");
-        if (at) {
-          const t = new Date(at);
-          if (!isNaN(t.getTime())) {
-            return t;
-          }
-        }
-        const secs = Number(el.getAttribute("data-reset-secs"));
-        if (secs > 0) {
-          const target = new Date(Date.now() + secs * 1000);
-          el.setAttribute("data-reset-at", target.toISOString());
-          el.removeAttribute("data-reset-secs");
-          return target;
-        }
-        return null;
-      }
-
-      // One timer loop walks every card's window rows (no per-element globals)
-      function updateTimers() {
-        const els = document.querySelectorAll(".oc-win-reset");
-        for (let i = 0; i < els.length; i++) {
-          const el = els[i];
-          const target = resolveTarget(el);
-          el.textContent = target ? formatCountdown(target) : "-";
-        }
-      }
-
-      function chipFor(account, state) {
-        if (state === "error" && account.status_code === 401) {
-          return { cls: "exceeded", text: "凭据无效" };
-        }
-        return STATE_CHIPS[state] || STATE_CHIPS.error;
-      }
-
-      // Three-state note: disabled/exhausted explain themselves, offline/error
-      // keep the previous numbers and state when they were last good.
-      function noteFor(account, state) {
-        const last = lastSuccessText(account.last_success);
-        const code = account.status_code ? "上游 " + account.status_code : "";
-        if (state === "offline") {
-          const parts = ["离线"];
-          if (code) {
-            parts.push(code);
-          }
-          if (last) {
-            parts.push("最后成功 " + last);
-          }
-          return parts.join(" · ");
-        }
-        if (state === "error") {
-          if (account.status_code === 401) {
-            return "凭据无效，请检查该 key 或从配置中移除" + (last ? " · 最后成功 " + last : "");
-          }
-          const parts = ["查询失败"];
-          if (code) {
-            parts.push(code);
-          }
-          if (last) {
-            parts.push("最后成功 " + last);
-          }
-          return parts.join(" · ");
-        }
-        if (state === "disabled") {
-          return "上游报告该账号已停用";
-        }
-        if (state === "exhausted") {
-          return "上游报告该账号额度已耗尽";
-        }
-        return "";
-      }
-
-      function resetAttrs(win) {
-        if (win.reset_at) {
-          const t = new Date(win.reset_at);
-          if (!isNaN(t.getTime())) {
-            return ' data-reset-at="' + esc(t.toISOString()) + '"';
-          }
-        }
-        if (win.reset_in_seconds > 0) {
-          return ' data-reset-secs="' + esc(String(win.reset_in_seconds)) + '"';
-        }
-        return "";
-      }
-
-      function kvRow(label, valueHtml) {
-        return '<div class="acct-kv"><span class="acct-kv-label">' + esc(label) +
-          '</span><span class="acct-kv-val">' + valueHtml + '</span></div>';
-      }
-
-      // commandcode: money columns when used/cap are present, percent always,
-      // countdown from reset_at or reset_in_seconds. opencode: percent only.
-      function windowRows(provider, windows) {
-        let out = "";
-        for (let i = 0; i < WINDOW_DEFS.length; i++) {
-          const def = WINDOW_DEFS[i];
-          const win = windows && windows[def.key] ? windows[def.key] : null;
-          const pct = win ? clampPercent(win.percent) : null;
-          const isExceeded = win ? (win.exceeded === true || win.status === "exceeded") : false;
-          const level = win ? levelOf(pct, isExceeded) : "";
-          const barCls = level === "exceeded" ? " danger" : level === "warning" ? " warning" : "";
-          const pctCls = level === "exceeded" ? " bad" : (pct !== null && pct >= 80 ? " warn" : "");
-          const pctText = pct === null ? "-" : Math.round(pct) + "%";
-          const width = pct === null ? 0 : pct;
-          out += '<div class="oc-win-row">' +
-            '<span class="oc-win-name">' + def.name + '</span>' +
-            '<div class="progress-track oc-win-bar"><div class="progress-bar' + barCls + '" style="width:' + width + '%"></div></div>' +
-            '<span class="oc-win-pct' + pctCls + '">' + pctText + '</span>' +
-            '<span class="oc-win-reset countdown-timer"' + (win ? resetAttrs(win) : "") + '>-</span>' +
-            '</div>';
-          if (provider === "commandcode" && win && (win.used || win.cap || win.remaining)) {
-            let money = "已用 " + fmtUSD(win.used) + " / " + fmtUSD(win.cap);
-            if (win.remaining) {
-              money += " · 剩余 " + fmtUSD(win.remaining);
-            }
-            out += '<div class="acct-win-money">' + money + '</div>';
-          }
-        }
-        return out;
-      }
-
-      function creditsRow(credits) {
-        if (!credits) {
-          return "";
-        }
-        const parts = [];
-        if (credits.monthly) {
-          parts.push("月度 " + fmtUSD(credits.monthly));
-        }
-        if (credits.opensource) {
-          parts.push("赠送 " + fmtUSD(credits.opensource));
-        }
-        if (credits.available) {
-          parts.push("可用 " + fmtUSD(credits.available));
-        }
-        if (parts.length === 0) {
-          return "";
-        }
-        return kvRow("额度", parts.join(" · "));
-      }
-
-      // DeepSeek: balance (multi-currency joined with " · ") + derived spend
-      function deepSeekBlock(account) {
-        const bal = account.balance;
-        const spend = account.spend;
-        let out = "";
-
-        let primary = null;
-        const parts = [];
-        if (bal && Array.isArray(bal.entries)) {
-          for (let i = 0; i < bal.entries.length; i++) {
-            const e = bal.entries[i];
-            if (e && !primary && e.currency === bal.primary_currency) {
-              primary = e;
-            }
-            if (e) {
-              parts.push(fmtMoney(e.symbol, e.total));
-            }
-          }
-          if (!primary && bal.entries.length > 0) {
-            primary = bal.entries[0];
-          }
-        }
-        out += kvRow("余额", parts.length > 0 ? parts.join(" · ") : "-");
-
-        const split = [];
-        if (primary) {
-          split.push("充值 " + fmtMoney(primary.symbol, primary.topped_up));
-          split.push("赠送 " + fmtMoney(primary.symbol, primary.granted));
-        }
-        out += kvRow("分项", split.length > 0 ? split.join(" · ") : "-");
-
-        const sym = (spend && spend.symbol) || (primary ? primary.symbol : "");
-        if (spend) {
-          out += kvRow("消费",
-            "今日 " + fmtMoney(sym, spend.today) +
-            " · 近7天 " + fmtMoney(sym, spend.last_7d) +
-            " · 近30天 " + fmtMoney(sym, spend.last_30d));
-        } else {
-          out += kvRow("消费", "-");
-        }
-
-        // 已用尽 when the upstream says so or the primary balance is <= 0
-        let usedUp = String(account.state || "") === "exhausted";
-        if (primary && primary.total !== undefined && primary.total !== null && primary.total !== "") {
-          const totalNum = Number(primary.total);
-          if (isFinite(totalNum) && totalNum <= 0) {
-            usedUp = true;
-          }
-        }
-        const trend = [];
-        if (spend && spend.per_day) {
-          trend.push("日均 " + fmtMoney(sym, spend.per_day));
-        }
-        if (spend && spend.runs_out_at) {
-          const d = new Date(spend.runs_out_at);
-          const day = isNaN(d.getTime())
-            ? "-"
-            : d.getFullYear() + "-" + pad(d.getMonth() + 1) + "-" + pad(d.getDate());
-          const days = typeof spend.runs_out_days === "number" && spend.runs_out_days > 0
-            ? spend.runs_out_days
-            : null;
-          trend.push((days !== null ? "预计 " + days + " 天后用尽" : "预计用尽") + " (" + day + ")");
-        } else if (usedUp) {
-          trend.push("已用尽");
-        }
-        out += kvRow("趋势", trend.length > 0 ? trend.join(" · ") : "-");
-
-        const sampled = [];
-        if (spend && typeof spend.points === "number") {
-          sampled.push(spend.points + " 点");
-        }
-        const last = lastSuccessText(account.last_success);
-        if (last) {
-          sampled.push("最后成功 " + last);
-        }
-        out += kvRow("采样", sampled.length > 0 ? sampled.join(" · ") : "-");
-        return out;
-      }
-
-      // ONE shared renderer: every tab goes through this and each account gets
-      // its own self-contained card. No provider-level status, no cross-account
-      // math anywhere.
-      function renderAccountCard(provider, account) {
-        const acc = account || {};
-        const state = acc.state ? String(acc.state) : (acc.ok ? "online" : "error");
-        const chip = chipFor(acc, state);
-        const isDown = state === "offline" || state === "error";
-        const keyId = acc.key_id ? String(acc.key_id) : "";
-        const label = acc.label ? String(acc.label) : (keyId || "-");
-
-        let html = '<div class="acct-card' + (isDown ? " is-down" : "") + '">';
-        html += '<div class="acct-head"><div class="acct-id">';
-        if (keyId && keyId !== label) {
-          html += '<span class="acct-label">' + esc(label) + '</span>' +
-            '<span class="acct-key">' + esc(keyId) + '</span>';
-        } else {
-          html += '<span class="acct-label">' + esc(label) + '</span>' +
-            '<span class="acct-key">' + esc(keyId || label) + '</span>';
-        }
-        const plan = acc.plan;
-        if (provider === "commandcode" && plan && (plan.name || plan.code)) {
-          html += '<span class="plan-tag">Plan: ' + esc(plan.name || plan.code) + '</span>';
-        }
-        html += '</div><span class="status-badge ' + chip.cls + '"><span class="status-dot"></span>' +
-          '<span>' + esc(chip.text) + '</span></span></div>';
-
-        const note = noteFor(acc, state);
-        if (note) {
-          html += '<div class="acct-note">' + esc(note) + '</div>';
-        }
-
-        if (provider === "commandcode" || provider === "opencode") {
-          html += '<div class="acct-rows">' + windowRows(provider, acc.windows) + '</div>';
-          if (provider === "commandcode") {
-            html += creditsRow(acc.credits);
-          }
-        } else {
-          html += deepSeekBlock(acc);
-        }
-
-        html += '</div>';
-        return html;
-      }
-
-      function setErrLine(el, msg) {
-        if (msg) {
-          el.textContent = String(msg);
-          el.classList.add("show");
-        } else {
-          el.textContent = "";
-          el.classList.remove("show");
+    if (!down) {
+      if (provider.id === "deepseek") {
+        card.appendChild(deepseekBody(acc));
+      } else {
+        const meters = windowMeters(acc);
+        if (meters.firstChild) card.appendChild(meters);
+        if (provider.id === "commandcode") {
+          const foot = creditsFooter(acc);
+          if (foot) card.appendChild(foot);
         }
       }
+    }
 
-      // Renders one provider group: each account card, plus a provider-level
-      // failure line inside that provider section only.
-      function paintProvider(provider, payload, providerErr) {
-        const slot = PROVIDER_SLOTS[provider];
-        if (!slot) {
-          return;
-        }
-        const accounts = payload && Array.isArray(payload.accounts) ? payload.accounts : [];
-        let cards = "";
-        for (let i = 0; i < accounts.length; i++) {
-          cards += renderAccountCard(provider, accounts[i]);
-        }
-        const body = cards || '<div class="empty-hint">暂无账号数据</div>';
-        slot.tab.innerHTML = body;
-        slot.all.innerHTML = body;
-        const errMsg = providerErr || (payload && payload.error) || "";
-        setErrLine(slot.tabErr, errMsg);
-        setErrLine(slot.allErr, errMsg);
+    const note = noteFor(provider, acc, state);
+    if (note) card.appendChild(h("p", "card-note", note));
+    return card;
+  }
+
+  /* ---------- rendering ---------- */
+  function clearGrids() {
+    const ids = ["ccAccounts", "ocAccounts", "dsAccounts", "tabCCAccounts", "tabOCAccounts", "tabDSAccounts"];
+    for (let i = 0; i < ids.length; i++) {
+      const grid = document.getElementById(ids[i]);
+      if (!grid) continue;
+      while (grid.firstChild) grid.removeChild(grid.firstChild);
+    }
+    const errs = document.querySelectorAll(".prov-error[data-dynamic='1']");
+    for (let j = 0; j < errs.length; j++) errs[j].parentNode.removeChild(errs[j]);
+  }
+
+  function renderProvider(provider, payload) {
+    const grid = document.getElementById(app.tab === "all" ? provider.gridId : provider.tabGridId);
+    if (!grid) return;
+    const block = grid.parentNode;
+    const data = payload.providers && payload.providers[provider.id] ? payload.providers[provider.id] : null;
+    const accounts = data && Array.isArray(data.accounts) ? data.accounts : [];
+    for (let i = 0; i < accounts.length; i++) {
+      grid.appendChild(cardForAccount(provider, accounts[i]));
+    }
+    if (accounts.length === 0) grid.appendChild(h("p", "empty", "暂无账号数据"));
+
+    const err = (payload.errors && payload.errors[provider.id]) || (data && data.error) || "";
+    if (err) {
+      let line = block.querySelector(".prov-error");
+      if (!line) {
+        line = h("p", "prov-error");
+        line.setAttribute("data-dynamic", "1");
+        block.insertBefore(line, grid);
       }
+      line.textContent = String(err) + " ";
+      const retry = h("button", "btn-link", "重试");
+      retry.type = "button";
+      retry.addEventListener("click", fetchUsage);
+      line.appendChild(retry);
+    }
+  }
 
-      function paintAllProvidersWithError(msg) {
-        paintProvider("commandcode", null, msg);
-        paintProvider("opencode", null, msg);
-        paintProvider("deepseek", null, msg);
+  function setPanels(visible, show) {
+    const allPanel = document.getElementById("panel-all");
+    if (allPanel) allPanel.hidden = !show || visible !== "all";
+    for (let i = 0; i < PROVIDERS.length; i++) {
+      const panelId = "panel-" + PROVIDERS[i].id;
+      const panel = document.getElementById(panelId);
+      if (panel) panel.hidden = !show || visible !== PROVIDERS[i].id;
+    }
+  }
+
+  /* Only the visible section is in the DOM: switching tabs re-renders it and
+     clears the previous one, so countdown nodes are never duplicated. */
+  function render() {
+    timers.clear();
+    clearGrids();
+    const visible = app.tab || "all";
+    const payload = app.payload;
+    if (!payload) {
+      /* Nothing rendered yet: skeleton while the first request is in flight,
+         one page-level empty state once that request failed. */
+      setPanels(visible, false);
+      if (app.coldFailed) {
+        hideSkeleton();
+        showEmptyState();
+      } else {
+        hideEmptyState();
+        showSkeleton();
       }
+      updateHeader();
+      return;
+    }
+    hideSkeleton();
+    hideEmptyState();
+    setPanels(visible, true);
+    for (let i = 0; i < PROVIDERS.length; i++) {
+      if (visible !== "all" && visible !== PROVIDERS[i].id) continue;
+      renderProvider(PROVIDERS[i], payload);
+    }
+    updateHeader();
+  }
 
-      function tabFromHash(raw) {
-        const name = String(raw === null || raw === undefined ? "" : raw).replace(/^#/, "");
-        for (let i = 0; i < TABS.length; i++) {
-          if (TABS[i] === name) {
-            return name;
-          }
-        }
-        return "all";
+  function updateUrl() {
+    const url = location.pathname + location.search + (app.tab === "all" ? "" : "#" + app.tab);
+    try {
+      history.replaceState(null, "", url);
+    } catch (e) {
+      if (app.tab === "all") location.hash = "";
+      else location.hash = app.tab;
+    }
+  }
+
+  function setTab(id, updateHash) {
+    app.tab = validTab(id);
+    const btns = document.querySelectorAll("[data-tab]");
+    for (let i = 0; i < btns.length; i++) {
+      const on = btns[i].getAttribute("data-tab") === app.tab;
+      btns[i].setAttribute("aria-selected", on ? "true" : "false");
+      btns[i].tabIndex = on ? 0 : -1;
+    }
+    render();
+    if (updateHash) updateUrl();
+  }
+
+  function validTab(v) {
+    for (let i = 0; i < TABS.length; i++) if (TABS[i] === v) return v;
+    return "all";
+  }
+
+  function tick() {
+    timers.forEach(function (target, node) {
+      const text = countdownText(target - nowMs());
+      if (node.textContent !== text) node.textContent = text;
+    });
+    updateHeader();
+  }
+
+  /* ---------- header ---------- */
+  function updateHeader() {
+    const el = document.getElementById("lastUpdated");
+    if (!el) return;
+    el.classList.remove("is-warn", "is-crit");
+    let text = "正在获取…";
+    if (!app.updatedMs && app.coldFailed) {
+      el.classList.add("is-crit");
+      text = "获取失败";
+    } else if (app.updatedMs) {
+      const age = nowMs() - app.updatedMs;
+      text = "上次更新 " + fmtHMS(app.updatedMs) + " · " + agoText(app.updatedMs);
+      if (app.cached) text += " · 缓存数据";
+      if (app.failed || age > 30 * 60 * 1000) {
+        el.classList.add("is-crit");
+        text += " · 可能已过期";
+      } else if (age > 5 * 60 * 1000) {
+        el.classList.add("is-warn");
       }
+    }
+    if (el.textContent !== text) el.textContent = text;
+  }
 
-      function setActiveTab(tab, updateHash) {
-        const target = SECTION_BY_TAB[tab] ? tab : "all";
-        const btns = document.querySelectorAll(".tab-btn");
-        for (let i = 0; i < btns.length; i++) {
-          btns[i].classList.toggle("active", btns[i].getAttribute("data-tab") === target);
-        }
-        for (let i = 0; i < TABS.length; i++) {
-          SECTION_BY_TAB[TABS[i]].classList.toggle("active", TABS[i] === target);
-        }
-        if (updateHash) {
-          if (target === "all") {
-            // All is the default tab: no hash
-            history.replaceState(null, "", location.pathname + location.search);
-          } else {
-            location.hash = target;
-          }
-        }
+  /* ---------- skeleton / banner ---------- */
+  function showSkeleton() {
+    const skel = document.getElementById("skeleton");
+    const mainEl = document.querySelector("main");
+    if (skel) {
+      skel.hidden = false;
+      skel.setAttribute("aria-busy", "true");
+    }
+    if (mainEl) mainEl.setAttribute("aria-busy", "true");
+  }
+
+  function hideSkeleton() {
+    const skel = document.getElementById("skeleton");
+    const mainEl = document.querySelector("main");
+    if (skel) {
+      skel.hidden = true;
+      skel.setAttribute("aria-busy", "false");
+    }
+    if (mainEl) mainEl.setAttribute("aria-busy", "false");
+  }
+
+  function showEmptyState() {
+    const box = document.getElementById("emptyState");
+    const sub = document.getElementById("emptySub");
+    hideSkeleton();
+    if (sub) sub.textContent = app.coldCause || EMPTY_CAUSE_OTHER;
+    if (box) box.hidden = false;
+  }
+
+  function hideEmptyState() {
+    const box = document.getElementById("emptyState");
+    if (box) box.hidden = true;
+  }
+
+  function showBanner(message, tone, mode) {
+    const box = document.getElementById("banner");
+    const text = document.getElementById("bannerText");
+    const action = document.getElementById("bannerAction");
+    if (!box || !text || !action) return;
+    bannerMode = mode;
+    text.textContent = message;
+    action.textContent = mode === "settings" ? "打开设置" : "重试";
+    box.classList.remove("is-warn", "is-crit");
+    box.classList.add(tone === "warn" ? "is-warn" : "is-crit");
+    box.hidden = false;
+  }
+
+  function hideBanner() {
+    const box = document.getElementById("banner");
+    if (box) box.hidden = true;
+  }
+
+  function onBannerAction() {
+    if (bannerMode === "settings") {
+      openSettings();
+      return;
+    }
+    fetchUsage();
+  }
+
+  /* ---------- data ---------- */
+  function fieldValue(id) {
+    const el = document.getElementById(id);
+    return el ? String(el.value || "") : "";
+  }
+
+  function splitKeys(text) {
+    const lines = String(text === null || text === undefined ? "" : text).split("\n");
+    const out = [];
+    for (let i = 0; i < lines.length; i++) {
+      const v = lines[i].trim();
+      if (v) out.push(v);
+    }
+    return out;
+  }
+
+  function getStoredManagementKey() {
+    const typed = fieldValue("mgmtKey").trim();
+    if (typed) return typed;
+    for (let i = 0; i < MGMT_KEYS.length; i++) {
+      let stored = null;
+      try {
+        stored = localStorage.getItem(MGMT_KEYS[i]);
+      } catch (e) {
+        stored = null;
       }
+      if (stored && stored.trim()) return stored.trim();
+    }
+    return "";
+  }
 
-      // Single request for all three providers; each group is rendered from its
-      // own payload and a provider-level failure stays inside that section.
-      async function fetchUsage() {
-        refreshIcon.classList.add("spin");
-        btnRefresh.disabled = true;
+  function buildRequestBody() {
+    const body = {};
+    const token = fieldValue("sessionToken").trim();
+    if (token) body.session_token = token;
+    const cc = splitKeys(fieldValue("ccKeys"));
+    const oc = splitKeys(fieldValue("ocKeys"));
+    const ds = splitKeys(fieldValue("dsKeys"));
+    if (cc.length > 0) body.commandcode_api_keys = cc;
+    if (oc.length > 0) body.opencode_api_keys = oc;
+    if (ds.length > 0) body.deepseek_api_keys = ds;
+    return body;
+  }
 
-        const mgmtKey = getStoredManagementKey();
-        const headers = {
-          "Accept": "application/json",
-          "Content-Type": "application/json"
-        };
-        if (mgmtKey) {
-          headers["Authorization"] = "Bearer " + mgmtKey;
-          headers["X-Management-Key"] = mgmtKey;
-        }
+  function setBusy(flag) {
+    app.busy = flag;
+    if (btnRefresh) {
+      btnRefresh.disabled = flag;
+      btnRefresh.setAttribute("aria-busy", flag ? "true" : "false");
+      if (flag) btnRefresh.classList.add("is-loading");
+      else btnRefresh.classList.remove("is-loading");
+    }
+    if (btnRefreshLabel) btnRefreshLabel.textContent = flag ? "刷新中" : "刷新";
+  }
 
-        // Overrides affect this request only and are never persisted
-        const bodyObj = {};
-        const sessionToken = inputSessionToken.value.trim();
-        const ccKeys = splitKeys(inputCommandCodeKeys.value);
-        const ocKeys = splitKeys(inputOpenCodeKeys.value);
-        const dsKeys = splitKeys(inputDeepSeekKeys.value);
-        if (sessionToken) {
-          bodyObj.session_token = sessionToken;
-        }
-        if (ccKeys.length > 0) {
-          bodyObj.commandcode_api_keys = ccKeys;
-        }
-        if (ocKeys.length > 0) {
-          bodyObj.opencode_api_keys = ocKeys;
-        }
-        if (dsKeys.length > 0) {
-          bodyObj.deepseek_api_keys = dsKeys;
-        }
+  function saveCache(rawText, atMs) {
+    if (!rawText) return;
+    try {
+      localStorage.setItem(CACHE_KEY, JSON.stringify({ at: atMs, raw: rawText }));
+    } catch (e) {
+      /* storage full or disabled: caching is best-effort */
+    }
+  }
 
-        try {
-          const res = await fetch(ALL_ENDPOINT, {
-            method: "POST",
-            headers: headers,
-            body: JSON.stringify(bodyObj)
-          });
+  function acceptPayload(json, rawText, atMs) {
+    const fromCache = typeof atMs === "number";
+    app.payload = json;
+    app.updatedMs = fromCache ? atMs : (parseTime(json.updated_at) || nowMs());
+    app.failed = json.ok === false;
+    app.cached = fromCache;
+    app.coldFailed = false;
+    render();
+    tick();
+    if (fromCache) return;
+    saveCache(rawText, app.updatedMs);
+    if (json.ok === false) showBanner("所有数据源查询失败，请检查配置或凭据。", "crit", "retry");
+    else hideBanner();
+  }
 
-          if (res.status === 401 || res.status === 403) {
-            settingsDrawer.classList.add("open");
-            showAlert("需要 CLIProxyAPI 管理密钥 (401/403)。请在设置中填入 Management Key 并保存。", true);
-            return;
-          }
+  function loadCache() {
+    let stored = null;
+    try {
+      stored = localStorage.getItem(CACHE_KEY);
+    } catch (e) {
+      stored = null;
+    }
+    if (!stored) return false;
+    let wrap = null;
+    try {
+      wrap = JSON.parse(stored);
+    } catch (e) {
+      wrap = null;
+    }
+    if (!wrap || typeof wrap.raw !== "string" || typeof wrap.at !== "number") return false;
+    let data = null;
+    try {
+      data = JSON.parse(wrap.raw);
+    } catch (e) {
+      data = null;
+    }
+    if (!data) return false;
+    acceptPayload(data, "", wrap.at);
+    return true;
+  }
 
-          let json = null;
-          try {
-            json = await res.json();
-          } catch (e) {
-            json = null;
-          }
-          if (!json) {
-            const msg = "获取配额失败 (HTTP " + res.status + ")";
-            paintAllProvidersWithError(msg);
-            showAlert(msg);
-            return;
-          }
+  function onAuthRequired() {
+    app.failed = true;
+    app.coldFailed = app.payload === null;
+    app.coldCause = EMPTY_CAUSE_AUTH;
+    if (app.coldFailed) render();
+    updateHeader();
+    showBanner("需要 CLIProxyAPI 管理密钥 (401/403)。请在设置中填入 Management Key 并保存。", "warn", "settings");
+    openSettings();
+  }
 
-          const providers = json.providers || {};
-          const errs = json.errors || {};
-          paintProvider("commandcode", providers.commandcode, errs.commandcode);
-          paintProvider("opencode", providers.opencode, errs.opencode);
-          paintProvider("deepseek", providers.deepseek, errs.deepseek);
+  function onFetchError(message) {
+    app.failed = true;
+    app.coldFailed = app.payload === null;
+    app.coldCause = EMPTY_CAUSE_OTHER;
+    if (app.coldFailed) render();
+    updateHeader();
+    showBanner(message, "crit", "retry");
+  }
 
-          if (json.ok === false) {
-            showAlert("所有数据源查询失败，请检查配置或凭据。");
-          } else {
-            hideAlert();
-          }
-
-          const ts = json.updated_at ? new Date(json.updated_at) : new Date();
-          lastUpdated.textContent = isNaN(ts.getTime()) ? new Date().toLocaleString() : ts.toLocaleString();
-          updateTimers();
-        } catch (err) {
-          const msg = "网络或同源请求错误: " + err.message;
-          paintAllProvidersWithError(msg);
-          showAlert(msg);
-        } finally {
-          refreshIcon.classList.remove("spin");
-          btnRefresh.disabled = false;
-        }
-      }
-
-      // Event Listeners
-      btnRefresh.addEventListener("click", fetchUsage);
-
-      btnSettings.addEventListener("click", function () {
-        settingsDrawer.classList.toggle("open");
+  async function fetchUsage() {
+    if (app.busy) return;
+    setBusy(true);
+    const key = getStoredManagementKey();
+    const headers = { "Accept": "application/json", "Content-Type": "application/json" };
+    if (key) {
+      headers["Authorization"] = "Bearer " + key;
+      headers["X-Management-Key"] = key;
+    }
+    try {
+      const res = await fetch(ALL_ENDPOINT, {
+        method: "POST",
+        headers: headers,
+        credentials: "same-origin",
+        body: JSON.stringify(buildRequestBody())
       });
-
-      btnCloseSettings.addEventListener("click", function () {
-        settingsDrawer.classList.remove("open");
-      });
-
-      btnSaveConfig.addEventListener("click", function () {
-        const key = inputMgmtKey.value.trim();
-        if (key) {
-          localStorage.setItem("management_key", key);
-        }
-        fetchUsage();
-      });
-
-      // Tab switching + hash routing (#commandcode | #opencode | #deepseek)
-      const tabBtns = tabBar.querySelectorAll(".tab-btn");
-      for (let i = 0; i < tabBtns.length; i++) {
-        tabBtns[i].addEventListener("click", function (ev) {
-          const btn = ev.currentTarget;
-          setActiveTab(btn.getAttribute("data-tab"), true);
-        });
+      if (res.status === 401 || res.status === 403) {
+        onAuthRequired();
+        return;
       }
-
-      function syncTheme() {
-        let themeSetting = null;
-
-        // 1. Try reading from parent window (if same-origin iframe)
-        try {
-          if (window.parent && window.parent !== window && window.parent.document) {
-            const parentTheme = window.parent.document.documentElement.getAttribute("data-theme");
-            if (parentTheme) {
-              themeSetting = parentTheme;
-            }
-          }
-        } catch (e) {}
-
-        // 2. Try reading from localStorage['cli-proxy-theme']
-        if (!themeSetting) {
-          try {
-            const stored = localStorage.getItem("cli-proxy-theme");
-            if (stored) {
-              const parsed = JSON.parse(stored);
-              if (parsed && parsed.state) {
-                if (parsed.state.theme) {
-                  themeSetting = parsed.state.theme;
-                }
-                if (parsed.state.resolvedTheme && themeSetting === "auto") {
-                  themeSetting = parsed.state.resolvedTheme;
-                }
-              }
-            }
-          } catch (e) {}
-        }
-
-        // 3. Fallback to own html attribute
-        if (!themeSetting) {
-          themeSetting = document.documentElement.getAttribute("data-theme");
-        }
-
-        // Apply theme to documentElement
-        const docEl = document.documentElement;
-        if (themeSetting === "dark") {
-          docEl.setAttribute("data-theme", "dark");
-        } else if (themeSetting === "white" || themeSetting === "light") {
-          docEl.setAttribute("data-theme", themeSetting);
-        } else {
-          // auto or unset: check system preference
-          const isDark = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
-          if (isDark) {
-            docEl.setAttribute("data-theme", "dark");
-          } else {
-            docEl.setAttribute("data-theme", "light");
-          }
-        }
+      const rawText = await res.text();
+      let json = null;
+      try {
+        json = JSON.parse(rawText);
+      } catch (e) {
+        json = null;
       }
-
-      // Initialize theme and sync listeners
-      syncTheme();
-      window.addEventListener("storage", function (e) {
-        if (e.key === "cli-proxy-theme") {
-          syncTheme();
-        }
-      });
-      if (window.matchMedia) {
-        window.matchMedia("(prefers-color-scheme: dark)").addEventListener("change", syncTheme);
+      if (!json) {
+        onFetchError("获取配额失败 (HTTP " + res.status + ")");
+        return;
       }
-      setInterval(syncTheme, 2000);
+      acceptPayload(json, rawText, null);
+    } catch (err) {
+      onFetchError("网络或同源请求错误: " + (err && err.message ? err.message : String(err)));
+    } finally {
+      setBusy(false);
+    }
+  }
 
-      // Single countdown loop for every card's window rows
-      setInterval(updateTimers, 1000);
-
-      // Init on load
-      const initKey = localStorage.getItem("management_key") || localStorage.getItem("cpa_management_key");
-      if (initKey) {
-        inputMgmtKey.value = initKey;
-      }
-
-      // Restore the tab from the hash; no hash means the All tab
-      setActiveTab(tabFromHash(location.hash), false);
-      window.addEventListener("hashchange", function () {
-        setActiveTab(tabFromHash(location.hash), false);
-      });
-
-      // Initial fetch
+  /* ---------- auto refresh ---------- */
+  function applyAutoRefresh() {
+    if (autoTimer) {
+      clearInterval(autoTimer);
+      autoTimer = null;
+    }
+    if (!app.autoRefresh) return;
+    autoTimer = setInterval(function () {
+      if (document.hidden) return;
       fetchUsage();
-    })();
-  </script>
+    }, app.autoRefresh * 1000);
+  }
+
+  function focusables(root) {
+    const sel = "a[href],button:not([disabled]),input:not([disabled]),textarea:not([disabled]),select:not([disabled]),summary,[tabindex]:not([tabindex='-1'])";
+    const list = root.querySelectorAll(sel);
+    const out = [];
+    for (let i = 0; i < list.length; i++) {
+      const node = list[i];
+      if (node.offsetParent === null) continue;
+      const box = node.getBoundingClientRect();
+      if (box.width === 0 || box.height === 0) continue;
+      const closed = node.closest("details:not([open])");
+      if (closed && node.tagName !== "SUMMARY") continue;
+      out.push(node);
+    }
+    return out;
+  }
+
+  function openSettings() {
+    lastFocus = document.activeElement;
+    settingsEl.classList.add("is-open");
+    settingsEl.setAttribute("aria-hidden", "false");
+    scrimEl.hidden = false;
+    const list = focusables(settingsEl);
+    if (list.length > 0) list[0].focus();
+  }
+
+  function closeSettings() {
+    settingsEl.classList.remove("is-open");
+    settingsEl.setAttribute("aria-hidden", "true");
+    scrimEl.hidden = true;
+    const target = lastFocus || btnSettingsEl;
+    lastFocus = null;
+    if (target && target.focus) target.focus();
+  }
+
+  function settingsOpen() {
+    return settingsEl.classList.contains("is-open");
+  }
+
+  function bind() {
+    btnRefresh = document.getElementById("btnRefresh");
+    btnRefreshLabel = document.getElementById("btnRefreshLabel");
+    settingsEl = document.getElementById("settings");
+    scrimEl = document.getElementById("scrim");
+    btnSettingsEl = document.getElementById("btnSettings");
+    const mgmt = document.getElementById("mgmtKey");
+
+    const storedKey = getStoredManagementKey();
+    if (storedKey && mgmt) mgmt.value = storedKey;
+
+    btnRefresh.addEventListener("click", fetchUsage);
+    btnSettingsEl.addEventListener("click", openSettings);
+    document.getElementById("btnCloseSettings").addEventListener("click", closeSettings);
+    scrimEl.addEventListener("click", closeSettings);
+    document.getElementById("bannerClose").addEventListener("click", hideBanner);
+    document.getElementById("bannerAction").addEventListener("click", onBannerAction);
+    document.getElementById("emptyRetry").addEventListener("click", fetchUsage);
+
+    document.addEventListener("keydown", function (ev) {
+      if (ev.key === "Escape" && settingsOpen()) {
+        ev.preventDefault();
+        closeSettings();
+      }
+    });
+
+    settingsEl.addEventListener("keydown", function (ev) {
+      if (ev.key !== "Tab") return;
+      const list = focusables(settingsEl);
+      if (list.length === 0) return;
+      const first = list[0];
+      const last = list[list.length - 1];
+      if (ev.shiftKey && document.activeElement === first) {
+        ev.preventDefault();
+        last.focus();
+      } else if (!ev.shiftKey && document.activeElement === last) {
+        ev.preventDefault();
+        first.focus();
+      }
+    });
+
+    const toggle = document.getElementById("btnToggleKey");
+    toggle.addEventListener("click", function () {
+      const shown = mgmt.type === "text";
+      mgmt.type = shown ? "password" : "text";
+      toggle.setAttribute("aria-pressed", shown ? "false" : "true");
+      toggle.textContent = shown ? "显示" : "隐藏";
+    });
+
+    document.getElementById("btnSaveKey").addEventListener("click", function () {
+      const value = mgmt.value.trim();
+      if (value) {
+        try {
+          localStorage.setItem("management_key", value);
+        } catch (e) {
+          /* storage disabled: the key stays in the input for this request */
+        }
+      }
+      closeSettings();
+      fetchUsage();
+    });
+
+    const tabBar = document.getElementById("tabBar");
+    tabBar.addEventListener("click", function (ev) {
+      const btn = ev.target.closest("[data-tab]");
+      if (!btn) return;
+      setTab(btn.getAttribute("data-tab"), true);
+    });
+    tabBar.addEventListener("keydown", function (ev) {
+      const btns = tabBar.querySelectorAll("[data-tab]");
+      let index = -1;
+      for (let i = 0; i < btns.length; i++) if (btns[i] === document.activeElement) index = i;
+      if (index < 0) return;
+      let next = -1;
+      if (ev.key === "ArrowRight") next = (index + 1) % btns.length;
+      else if (ev.key === "ArrowLeft") next = (index - 1 + btns.length) % btns.length;
+      else if (ev.key === "Home") next = 0;
+      else if (ev.key === "End") next = btns.length - 1;
+      if (next < 0) return;
+      ev.preventDefault();
+      btns[next].focus();
+      setTab(btns[next].getAttribute("data-tab"), true);
+    });
+    window.addEventListener("hashchange", function () {
+      setTab(validTab(String(location.hash || "").replace(/^#/, "")), false);
+    });
+
+    const select = document.getElementById("autoRefresh");
+    let storedInterval = "300";
+    try {
+      const rawInterval = localStorage.getItem("quota_autorefresh");
+      if (rawInterval !== null) storedInterval = rawInterval;
+    } catch (e) {
+      storedInterval = "300";
+    }
+    const choices = ["off", "30", "60", "300", "900"];
+    select.value = choices.indexOf(storedInterval) >= 0 ? storedInterval : "300";
+    app.autoRefresh = select.value === "off" ? 0 : Number(select.value);
+    select.addEventListener("change", function () {
+      app.autoRefresh = select.value === "off" ? 0 : Number(select.value);
+      try {
+        localStorage.setItem("quota_autorefresh", select.value);
+      } catch (e) {
+        /* storage disabled: keep the in-memory value */
+      }
+      applyAutoRefresh();
+    });
+
+    document.addEventListener("visibilitychange", function () {
+      if (!document.hidden && app.autoRefresh && nowMs() - app.updatedMs > app.autoRefresh * 1000) fetchUsage();
+    });
+  }
+
+  /* ---------- theme ----------
+     Priority: localStorage ("cli-proxy-theme": zustand shape, plain object or
+     raw string; a bare "theme" key is accepted for older host builds) > OS.
+     auto removes data-theme so prefers-color-scheme applies. */
+  const THEME_MODES = { auto: "auto", dark: "dark", light: "light", white: "light" };
+
+  function themeFromValue(value) {
+    if (value === null || value === undefined) return null;
+    const s = String(value).trim().toLowerCase().replace(/^"|"$/g, "");
+    return THEME_MODES[s] || null;
+  }
+
+  function themeFromStorage() {
+    const keys = ["cli-proxy-theme", "theme"];
+    for (let i = 0; i < keys.length; i++) {
+      let raw = null;
+      try {
+        raw = localStorage.getItem(keys[i]);
+      } catch (e) {
+        raw = null;
+      }
+      if (!raw) continue;
+      const txt = String(raw).trim();
+      let mode = null;
+      if (txt.charAt(0) === "{") {
+        let obj = null;
+        try {
+          obj = JSON.parse(txt);
+        } catch (e) {
+          obj = null;
+        }
+        if (obj) {
+          if (obj.state && typeof obj.state === "object") {
+            mode = themeFromValue(obj.state.theme) || themeFromValue(obj.state.resolvedTheme);
+          }
+          if (!mode) mode = themeFromValue(obj.theme) || themeFromValue(obj.resolvedTheme);
+        }
+      } else {
+        mode = themeFromValue(txt);
+      }
+      if (mode) return mode;
+    }
+    return null;
+  }
+
+  function themeMode() {
+    const stored = themeFromStorage();
+    if (stored) return stored;
+    return "auto";
+  }
+
+  function applyTheme() {
+    const mode = themeMode();
+    const docEl = document.documentElement;
+    if (mode === "auto") {
+      docEl.removeAttribute("data-theme");
+    } else {
+      docEl.setAttribute("data-theme", mode);
+    }
+  }
+
+  function initTheme() {
+    applyTheme();
+    window.addEventListener("storage", function (ev) {
+      if (ev.key === null || ev.key === "cli-proxy-theme" || ev.key === "theme") applyTheme();
+    });
+    if (window.matchMedia) {
+      const mq = window.matchMedia("(prefers-color-scheme: dark)");
+      if (mq.addEventListener) mq.addEventListener("change", applyTheme);
+    }
+  }
+
+  function init() {
+    initTheme();
+    bind();
+    loadCache();
+    setTab(validTab(String(location.hash || "").replace(/^#/, "")), false);
+    applyAutoRefresh();
+    tick();
+    setInterval(tick, 1000);
+    fetchUsage();
+  }
+
+  init();
+})();
+</script>
 </body>
 </html>
 `

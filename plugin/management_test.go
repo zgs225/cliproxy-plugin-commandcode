@@ -322,7 +322,7 @@ func TestHandleManagement_QuotaResource(t *testing.T) {
 		page := string(resp.Body)
 		mustContain := []string{
 			"用量配额",
-			"v0.6.0",
+			"v0.6.1",
 			"ccAccounts",
 			"ocAccounts",
 			"dsAccounts",
