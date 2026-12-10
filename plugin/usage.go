@@ -570,18 +570,174 @@ func LabelForKey(label, keyID string) string {
 //
 // A single credential's failure must be isolated to its own Account. No field
 // may aggregate across accounts.
-//
-// TODO(batch1-SA-Usage): implement (reuse executeUsageQuery-equivalent logic
-// and doUpstreamRequest; the monthly window comes from the credits response plus
-// the optional usage summary, exactly as formatMonthlyWindow does today).
 func QueryCommandCodeAccounts(ctx context.Context, apiBase string, creds []Credential, sessionToken, hostCallbackID string, now time.Time) []Account {
-	_ = ctx
-	_ = apiBase
-	_ = creds
-	_ = sessionToken
-	_ = hostCallbackID
-	_ = now
-	return nil
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	accounts := make([]Account, 0, len(creds))
+	for _, cred := range creds {
+		accounts = append(accounts, queryCommandCodeAccount(ctx, apiBase, cred, sessionToken, hostCallbackID, now))
+	}
+	return accounts
+}
+
+// queryCommandCodeAccount performs one credential's Command Code query. Every
+// failure mode is recorded on the returned Account; nothing is ever returned as
+// an error so the caller's loop can never be aborted by one credential.
+func queryCommandCodeAccount(ctx context.Context, apiBase string, cred Credential, sessionToken, hostCallbackID string, now time.Time) Account {
+	apiKey := strings.TrimSpace(cred.APIKey)
+	useAlpha := apiKey != ""
+	displayKey := apiKey
+	if !useAlpha {
+		displayKey = ExtractSessionToken(sessionToken)
+	}
+	keyID := MaskAPIKey(displayKey)
+	acc := Account{
+		KeyID: keyID,
+		Label: LabelForKey(cred.Label, keyID),
+		AsOf:  now.Format(time.RFC3339),
+	}
+
+	// Cookie path needs a session token; report the local configuration gap as
+	// an error account instead of pretending the upstream was unreachable.
+	if !useAlpha && displayKey == "" {
+		acc.State = StateError
+		acc.StatusCode = http.StatusBadRequest
+		acc.Error = "missing session_token: please provide a valid Command Code session token"
+		return acc
+	}
+
+	var raw []byte
+	var statusCode int
+	var errFetch error
+	if useAlpha {
+		raw, statusCode, errFetch = FetchCommandCodeCreditsAlphaRaw(ctx, apiBase, apiKey, hostCallbackID)
+	} else {
+		raw, statusCode, errFetch = FetchCreditsRaw(ctx, apiBase, sessionToken, hostCallbackID)
+	}
+	if errFetch != nil {
+		acc.State = StateOffline
+		acc.StatusCode = statusCode
+		if acc.StatusCode == 0 || acc.StatusCode == http.StatusOK {
+			acc.StatusCode = http.StatusBadGateway
+		}
+		acc.Error = "commandcode upstream request failed: " + errFetch.Error()
+		return acc
+	}
+
+	if statusCode != http.StatusOK {
+		acc.State = StateError
+		acc.StatusCode = statusCode
+		if statusCode == http.StatusUnauthorized || statusCode == http.StatusForbidden {
+			// Never echo the upstream body: it may contain the key or account data.
+			acc.Error = fmt.Sprintf("commandcode upstream returned %d: check commandcode_api_key", statusCode)
+		} else {
+			acc.Error = fmt.Sprintf("commandcode upstream returned %d", statusCode)
+		}
+		return acc
+	}
+
+	// Billing-period totals are best-effort: without them the monthly window
+	// cannot be derived (formatMonthlyWindow semantics) and is omitted.
+	summary := fetchCommandCodeSummary(ctx, apiBase, apiKey, sessionToken, hostCallbackID)
+
+	usage, errParse := ParseAndFormatUsage(raw, summary, now)
+	if errParse != nil {
+		acc.State = StateOffline
+		acc.StatusCode = http.StatusBadGateway
+		acc.Error = "failed to parse upstream usage: " + errParse.Error()
+		return acc
+	}
+
+	plan := usage.Plan
+	windows := &Windows{
+		Rolling5h: commandCodeWindow(usage.WindowLimits.FiveHour),
+		Weekly:    commandCodeWindow(usage.WindowLimits.Weekly),
+	}
+	if monthly := usage.WindowLimits.Monthly; monthly.Cap > 0 || monthly.Used > 0 {
+		windows.Monthly = commandCodeWindow(monthly)
+	}
+
+	acc.OK = true
+	acc.StatusCode = http.StatusOK
+	acc.Plan = &plan
+	acc.Credits = &CreditsData{
+		Monthly:    FormatMoney(usage.Credits.MonthlyCredits),
+		Opensource: FormatMoney(usage.Credits.OpensourceMonthlyCredits),
+		Available:  FormatMoney(usage.Credits.TotalCredits),
+	}
+	acc.Windows = windows
+	acc.State = accountStateFromWindows(windows.Rolling5h, windows.Weekly, windows.Monthly)
+	return acc
+}
+
+// fetchCommandCodeSummary fetches the billing-period usage totals once, trying
+// the /alpha endpoint for a Provider API key and the /internal endpoint for the
+// legacy session cookie. Any failure yields nil (monthly window omitted).
+func fetchCommandCodeSummary(ctx context.Context, apiBase, apiKey, sessionToken, hostCallbackID string) *UpstreamUsageSummaryResponse {
+	var raw []byte
+	var statusCode int
+	var errFetch error
+	if strings.TrimSpace(apiKey) != "" {
+		raw, statusCode, errFetch = FetchCommandCodeUsageSummaryAlphaRaw(ctx, apiBase, apiKey, hostCallbackID)
+	} else {
+		raw, statusCode, errFetch = FetchUsageSummaryRaw(ctx, apiBase, sessionToken, hostCallbackID)
+	}
+	if errFetch != nil || statusCode != http.StatusOK {
+		return nil
+	}
+	var parsed UpstreamUsageSummaryResponse
+	if err := json.Unmarshal(raw, &parsed); err != nil || parsed.TotalMonthlyCredits <= 0 {
+		return nil
+	}
+	return &parsed
+}
+
+// commandCodeWindow converts a formatted Command Code window into the unified
+// Window shape: money as decimal strings, percent numeric.
+func commandCodeWindow(w UsageWindowLimitData) *Window {
+	return &Window{
+		Used:           FormatMoney(w.Used),
+		Cap:            FormatMoney(w.Cap),
+		Remaining:      FormatMoney(w.Remaining),
+		Percent:        w.Percentage,
+		Exceeded:       w.Exceeded,
+		ResetAt:        w.ResetAt,
+		ResetInSeconds: w.ResetInSeconds,
+	}
+}
+
+// openCodeWindow converts a formatted OpenCode Go window into the unified
+// Window shape. OpenCode reports percentages only, so no money field is set and
+// they stay omitted from the JSON.
+func openCodeWindow(w OpenCodeFormattedWindow) *Window {
+	return &Window{
+		Percent:        w.Percent,
+		Exceeded:       w.Exceeded,
+		Status:         w.Status,
+		ResetAt:        w.ResetAt,
+		ResetInSeconds: w.ResetInSeconds,
+	}
+}
+
+// accountStateFromWindows derives the account state from its windows:
+// any exceeded / 100% window -> exceeded; else any window >= 80% -> warning;
+// else online. It deliberately returns a single per-account state and never
+// aggregates across accounts.
+func accountStateFromWindows(windows ...*Window) string {
+	state := StateOnline
+	for _, w := range windows {
+		if w == nil {
+			continue
+		}
+		if w.Exceeded || w.Percent >= 100 || w.Status == StateExceeded {
+			return StateExceeded
+		}
+		if w.Percent >= 80 {
+			state = StateWarning
+		}
+	}
+	return state
 }
 
 // QueryOpenCodeAccounts queries OpenCode Go usage once per credential and
@@ -594,13 +750,74 @@ func QueryCommandCodeAccounts(ctx context.Context, apiBase string, creds []Crede
 // else StateOnline; 401 -> StateError ("…: check opencode_api_key" when 401,
 // "upstream NNN" otherwise); transport/parse failure -> StateOffline.
 // Failures are isolated per credential; no cross-account aggregation.
-//
-// TODO(batch1-SA-Usage): implement.
 func QueryOpenCodeAccounts(ctx context.Context, apiBase string, creds []Credential, hostCallbackID string, now time.Time) []Account {
-	_ = ctx
-	_ = apiBase
-	_ = creds
-	_ = hostCallbackID
-	_ = now
-	return nil
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	accounts := make([]Account, 0, len(creds))
+	for _, cred := range creds {
+		accounts = append(accounts, queryOpenCodeAccount(ctx, apiBase, cred, hostCallbackID, now))
+	}
+	return accounts
+}
+
+// queryOpenCodeAccount performs one credential's OpenCode Go query.
+func queryOpenCodeAccount(ctx context.Context, apiBase string, cred Credential, hostCallbackID string, now time.Time) Account {
+	key := strings.TrimSpace(cred.APIKey)
+	keyID := MaskAPIKey(key)
+	acc := Account{
+		KeyID: keyID,
+		Label: LabelForKey(cred.Label, keyID),
+		AsOf:  now.Format(time.RFC3339),
+	}
+
+	if key == "" {
+		acc.State = StateError
+		acc.StatusCode = http.StatusBadRequest
+		acc.Error = "opencode_api_key is required. Configure opencode_api_keys in plugin config or pass it in the request"
+		return acc
+	}
+
+	raw, statusCode, errFetch := FetchOpenCodeUsageRaw(ctx, apiBase, key, hostCallbackID)
+	if errFetch != nil {
+		acc.State = StateOffline
+		acc.StatusCode = statusCode
+		if acc.StatusCode == 0 || acc.StatusCode == http.StatusOK {
+			acc.StatusCode = http.StatusBadGateway
+		}
+		acc.Error = "opencode upstream request failed: " + errFetch.Error()
+		return acc
+	}
+
+	if statusCode != http.StatusOK {
+		acc.State = StateError
+		acc.StatusCode = statusCode
+		if statusCode == http.StatusUnauthorized || statusCode == http.StatusForbidden {
+			// Never echo the upstream body: it may contain the key.
+			acc.Error = fmt.Sprintf("opencode upstream returned %d: check opencode_api_key", statusCode)
+		} else {
+			acc.Error = fmt.Sprintf("opencode upstream returned %d", statusCode)
+		}
+		return acc
+	}
+
+	usage, errParse := ParseOpenCodeUsage(raw, now)
+	if errParse != nil {
+		acc.State = StateOffline
+		acc.StatusCode = http.StatusBadGateway
+		acc.Error = "failed to parse opencode upstream usage: " + errParse.Error()
+		return acc
+	}
+
+	windows := &Windows{
+		Rolling5h: openCodeWindow(usage.Windows.Rolling),
+		Weekly:    openCodeWindow(usage.Windows.Weekly),
+		Monthly:   openCodeWindow(usage.Windows.Monthly),
+	}
+
+	acc.OK = true
+	acc.StatusCode = http.StatusOK
+	acc.Windows = windows
+	acc.State = accountStateFromWindows(windows.Rolling5h, windows.Weekly, windows.Monthly)
+	return acc
 }

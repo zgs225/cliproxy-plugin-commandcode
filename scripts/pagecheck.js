@@ -22,6 +22,59 @@ try {
 }
 console.log("pagecheck: embedded JS syntax OK");
 
+// --- DOM id guard (v0.6.0): every literal getElementById("x") /
+// querySelector("#x") id in the embedded JS must exist as id="x" in the HTML
+// body, and the aggregate UI removed in v0.6.0 must not come back (no
+// provider-level badge, no cross-account metric card, no provider box).
+const htmlBody = m[1].replace(/<script>[\s\S]*?<\/script>/g, "");
+const referencedIds = new Set();
+const idPatterns = [
+  /getElementById\(\s*"([^"]+)"/g,
+  /getElementById\(\s*'([^']+)'/g,
+  /querySelector(?:All)?\(\s*"#([^"]+)"/g,
+  /querySelector(?:All)?\(\s*'#([^']+)'/g,
+];
+for (const idPattern of idPatterns) {
+  for (const idHit of js.matchAll(idPattern)) referencedIds.add(idHit[1]);
+}
+const missingIds = [...referencedIds].filter(
+  (id) => !htmlBody.includes('id="' + id + '"')
+);
+const removedUi = [
+  "all-provider-card",
+  "allBadgeCommandcode",
+  "allBadgeOpencode",
+  "valTotalCredits",
+  "worstName",
+];
+const resurrected = removedUi.filter((needle) => m[1].includes(needle));
+let domGuardFailed = false;
+if (missingIds.length > 0) {
+  domGuardFailed = true;
+  console.error("pagecheck: embedded JS references DOM id(s) missing from the HTML body:");
+  for (const id of missingIds.sort())
+    console.error('  - #' + id + ' (no id="' + id + '" in the rendered page)');
+}
+if (resurrected.length > 0) {
+  domGuardFailed = true;
+  console.error(
+    "pagecheck: aggregate UI removed in v0.6.0 reappeared in the page source " +
+    "(one independent card per account, no provider badge, no summed metric):"
+  );
+  for (const needle of resurrected) console.error("  - " + needle);
+}
+if (domGuardFailed) {
+  console.error(
+    "pagecheck: fix the page (every getElementById id must exist; no aggregate " +
+    "element) or extend scripts/pagecheck.js"
+  );
+  process.exit(1);
+}
+console.log(
+  "pagecheck: DOM id guard OK (" + referencedIds.size +
+  " ids referenced, aggregate UI absent)"
+);
+
 // --- Undeclared-identifier audit (guards against ReferenceErrors like the
 // v0.4.4 `monthlyTargetTime is not defined` bug: a bare identifier read in
 // updateTimers() that was never declared and only existed as a global

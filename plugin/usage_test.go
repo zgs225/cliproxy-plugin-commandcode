@@ -3,9 +3,11 @@ package plugin
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -913,5 +915,574 @@ func TestFetchCommandCodeCreditsAlphaRaw_MissingKey(t *testing.T) {
 		if !strings.Contains(err.Error(), "missing commandcode_api_key") {
 			t.Errorf("key %q: error = %q, want it to mention missing commandcode_api_key", key, err.Error())
 		}
+	}
+}
+
+// ---------------------------------------------------------------------------
+// v0.6.0: per-credential account queries (one independent Account per
+// credential, no cross-account aggregation).
+// ---------------------------------------------------------------------------
+
+// mockCCAccountsCreditsJSON is a Command Code /alpha or /internal credits
+// payload with Pro-plan caps (5h 16 / weekly 40) so the inferred plan and the
+// window percentages stay deterministic. Reset timestamps are relative to now
+// so reset_in_seconds is stable.
+func mockCCAccountsCreditsJSON(now time.Time, fiveHourUsed float64, fiveHourExceeded bool) string {
+	return fmt.Sprintf(`{
+		"credits": {"monthlyCredits": 1000, "opensourceMonthlyCredits": 0},
+		"windowLimits": {
+			"fiveHour": {"used": %v, "cap": 16, "exceeded": %v, "resetAt": %d},
+			"weekly":   {"used": 30, "cap": 40, "exceeded": false, "resetAt": %q}
+		}
+	}`, fiveHourUsed, fiveHourExceeded, now.Add(2*time.Hour).Unix(), now.Add(72*time.Hour).Format(time.RFC3339))
+}
+
+// mockOpencodeAccountsUsageJSON is a OpenCode Go /usage payload whose reset
+// timestamps sit in the future relative to now.
+func mockOpencodeAccountsUsageJSON(now time.Time) string {
+	ts := func(d time.Duration) string { return now.Add(d).Format(time.RFC3339) }
+	return fmt.Sprintf(`{"usage":{
+		"rolling": {"status":"ok","percent":4, "resetsAt":"%s"},
+		"weekly":  {"status":"ok","percent":46,"resetsAt":"%s"},
+		"monthly": {"status":"ok","percent":23,"resetsAt":"%s"}
+	}}`, ts(2*time.Hour), ts(72*time.Hour), ts(30*24*time.Hour))
+}
+
+// Two good credentials and one 401: exactly three accounts in input order, the
+// failure isolated to its own account, and no raw key or upstream body leaked.
+func TestQueryCommandCodeAccounts_MultiCredentialIsolationAndOrder(t *testing.T) {
+	now := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	creditsBody := mockCCAccountsCreditsJSON(now, 8, false)
+
+	var seenAuth []string
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/alpha/billing/credits":
+			auth := r.Header.Get("Authorization")
+			seenAuth = append(seenAuth, auth)
+			if auth == "Bearer user-bad-401" {
+				w.WriteHeader(http.StatusUnauthorized)
+				_, _ = w.Write([]byte(`{"error":"invalid api key LEAKY_BODY"}`))
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(creditsBody))
+		case "/alpha/usage/summary":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"totalMonthlyCredits":30}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer ts.Close()
+
+	SetHostCaller(nil)
+	SetDefaultHTTPClient(ts.Client())
+	defer SetDefaultHTTPClient(&http.Client{Timeout: 15 * time.Second})
+
+	creds := []Credential{
+		{APIKey: "user-good-AAAA", Label: "主号"},
+		{APIKey: "user-bad-401"},
+		{APIKey: "user-good-CCCC"},
+	}
+	accounts := QueryCommandCodeAccounts(context.Background(), ts.URL, creds, "", "cb-1", now)
+
+	if len(accounts) != 3 {
+		t.Fatalf("len(accounts) = %d, want 3", len(accounts))
+	}
+	wantOrder := "Bearer user-good-AAAA,Bearer user-bad-401,Bearer user-good-CCCC"
+	if got := strings.Join(seenAuth, ","); got != wantOrder {
+		t.Errorf("credential query order = %q, want %q", got, wantOrder)
+	}
+
+	good := accounts[0]
+	if !good.OK || good.State != StateOnline {
+		t.Errorf("accounts[0] = %+v, want OK=true state=online", good)
+	}
+	if good.KeyID != MaskAPIKey("user-good-AAAA") {
+		t.Errorf("accounts[0].KeyID = %q, want masked key id", good.KeyID)
+	}
+	if good.Label != "主号" {
+		t.Errorf("accounts[0].Label = %q, want configured label to win", good.Label)
+	}
+	if good.AsOf != now.Format(time.RFC3339) {
+		t.Errorf("accounts[0].AsOf = %q, want %q", good.AsOf, now.Format(time.RFC3339))
+	}
+	if good.Plan == nil || good.Plan.Name != "Pro" || good.Plan.Code != "pro" {
+		t.Errorf("accounts[0].Plan = %+v, want Pro/pro", good.Plan)
+	}
+	if good.Credits == nil {
+		t.Fatal("accounts[0].Credits = nil, want non-nil")
+	}
+	wantCredits := CreditsData{Monthly: "1000.00", Opensource: "0.00", Available: "1000.00"}
+	if *good.Credits != wantCredits {
+		t.Errorf("accounts[0].Credits = %+v, want %+v", *good.Credits, wantCredits)
+	}
+	if good.Windows == nil || good.Windows.Rolling5h == nil || good.Windows.Weekly == nil || good.Windows.Monthly == nil {
+		t.Fatalf("accounts[0].Windows = %+v, want all three windows", good.Windows)
+	}
+	r5 := good.Windows.Rolling5h
+	if r5.Used != "8.00" || r5.Cap != "16.00" || r5.Remaining != "8.00" {
+		t.Errorf("rolling_5h money = %s/%s/%s, want 8.00/16.00/8.00", r5.Used, r5.Cap, r5.Remaining)
+	}
+	if r5.Percent != 50 {
+		t.Errorf("rolling_5h percent = %v, want 50", r5.Percent)
+	}
+	if r5.ResetInSeconds != 7200 {
+		t.Errorf("rolling_5h reset_in_seconds = %d, want 7200", r5.ResetInSeconds)
+	}
+	if good.Windows.Weekly.Percent != 75 {
+		t.Errorf("weekly percent = %v, want 75", good.Windows.Weekly.Percent)
+	}
+
+	bad := accounts[1]
+	if bad.OK {
+		t.Error("accounts[1].OK = true, want false (a 401 must not affect the other accounts)")
+	}
+	if bad.State != StateError {
+		t.Errorf("accounts[1].State = %q, want %q", bad.State, StateError)
+	}
+	if bad.StatusCode != http.StatusUnauthorized {
+		t.Errorf("accounts[1].StatusCode = %d, want 401", bad.StatusCode)
+	}
+	if bad.Error != "commandcode upstream returned 401: check commandcode_api_key" {
+		t.Errorf("accounts[1].Error = %q, want the check-commandcode_api_key hint", bad.Error)
+	}
+	if bad.Windows != nil || bad.Credits != nil || bad.Plan != nil {
+		t.Errorf("accounts[1] carries data on failure: %+v", bad)
+	}
+	if bad.Label != MaskAPIKey("user-bad-401") {
+		t.Errorf("accounts[1].Label = %q, want masked-key fallback", bad.Label)
+	}
+
+	if !accounts[2].OK || accounts[2].State != StateOnline {
+		t.Errorf("accounts[2] = %+v, want OK=true state=online", accounts[2])
+	}
+	if accounts[2].Label != MaskAPIKey("user-good-CCCC") {
+		t.Errorf("accounts[2].Label = %q, want masked-key fallback", accounts[2].Label)
+	}
+
+	raw, err := json.Marshal(accounts)
+	if err != nil {
+		t.Fatalf("marshal accounts: %v", err)
+	}
+	for _, leak := range []string{"user-good-AAAA", "user-bad-401", "user-good-CCCC", "LEAKY_BODY"} {
+		if strings.Contains(string(raw), leak) {
+			t.Errorf("serialized accounts leak %q: %s", leak, raw)
+		}
+	}
+}
+
+// All credentials failing must still yield one account per credential, each
+// carrying its own error and state.
+func TestQueryCommandCodeAccounts_AllFail(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write([]byte(`{"error":"boom"}`))
+	}))
+	defer ts.Close()
+
+	SetHostCaller(nil)
+	SetDefaultHTTPClient(ts.Client())
+	defer SetDefaultHTTPClient(&http.Client{Timeout: 15 * time.Second})
+
+	creds := []Credential{{APIKey: "user-bad-1111"}, {APIKey: "user-bad-2222"}}
+	accounts := QueryCommandCodeAccounts(context.Background(), ts.URL, creds, "", "", time.Time{})
+	if len(accounts) != 2 {
+		t.Fatalf("len(accounts) = %d, want 2", len(accounts))
+	}
+	for i, acc := range accounts {
+		if acc.OK {
+			t.Errorf("accounts[%d].OK = true, want false", i)
+		}
+		if acc.State != StateError {
+			t.Errorf("accounts[%d].State = %q, want %q", i, acc.State, StateError)
+		}
+		if acc.StatusCode != http.StatusInternalServerError {
+			t.Errorf("accounts[%d].StatusCode = %d, want 500", i, acc.StatusCode)
+		}
+		if acc.Error != "commandcode upstream returned 500" {
+			t.Errorf("accounts[%d].Error = %q, want upstream 500 text", i, acc.Error)
+		}
+	}
+}
+
+// A credential without an API key falls back to the legacy session-cookie
+// /internal endpoints; the masked session token becomes the key id.
+func TestQueryCommandCodeAccounts_CookieCredential(t *testing.T) {
+	now := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	creditsBody := mockCCAccountsCreditsJSON(now, 8, false)
+
+	var sawCookie, sawAuth string
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/internal/billing/credits":
+			sawCookie = r.Header.Get("Cookie")
+			sawAuth = r.Header.Get("Authorization")
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(creditsBody))
+		case "/internal/usage/summary":
+			// Non-fatal: monthly window cannot be derived and must be omitted.
+			w.WriteHeader(http.StatusInternalServerError)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer ts.Close()
+
+	SetHostCaller(nil)
+	SetDefaultHTTPClient(ts.Client())
+	defer SetDefaultHTTPClient(&http.Client{Timeout: 15 * time.Second})
+
+	accounts := QueryCommandCodeAccounts(context.Background(), ts.URL, []Credential{{}}, "sess-token-1234", "", now)
+	if len(accounts) != 1 {
+		t.Fatalf("len(accounts) = %d, want 1", len(accounts))
+	}
+	acc := accounts[0]
+	if !acc.OK || acc.State != StateOnline {
+		t.Errorf("account = %+v, want OK=true state=online", acc)
+	}
+	if acc.KeyID != MaskAPIKey("sess-token-1234") {
+		t.Errorf("KeyID = %q, want the masked session token", acc.KeyID)
+	}
+	if acc.Label != MaskAPIKey("sess-token-1234") {
+		t.Errorf("Label = %q, want masked-key fallback", acc.Label)
+	}
+	if sawAuth != "" {
+		t.Errorf("Authorization = %q, want no Bearer header on the cookie path", sawAuth)
+	}
+	if !strings.Contains(sawCookie, "sess-token-1234") {
+		t.Errorf("Cookie = %q, want the session cookie", sawCookie)
+	}
+	if acc.Windows == nil {
+		t.Fatal("Windows = nil, want non-nil")
+	}
+	if acc.Windows.Monthly != nil {
+		t.Errorf("Monthly = %+v, want nil when the summary is unavailable", acc.Windows.Monthly)
+	}
+
+	t.Run("missing session token", func(t *testing.T) {
+		missing := QueryCommandCodeAccounts(context.Background(), ts.URL, []Credential{{}}, "", "", now)
+		if len(missing) != 1 {
+			t.Fatalf("len(accounts) = %d, want 1", len(missing))
+		}
+		if missing[0].OK || missing[0].State != StateError || missing[0].StatusCode != http.StatusBadRequest {
+			t.Errorf("account = %+v, want a local 400 error account", missing[0])
+		}
+	})
+}
+
+// The monthly window is derived from the credits response plus the optional
+// billing-period summary; without a summary it must be omitted, never zeroed.
+func TestQueryCommandCodeAccounts_MonthlyWindow(t *testing.T) {
+	now := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	creditsBody := mockCCAccountsCreditsJSON(now, 8, false)
+
+	tests := []struct {
+		name          string
+		summaryStatus int
+		summaryBody   string
+		wantMonthly   bool
+	}{
+		{
+			name:          "summary available",
+			summaryStatus: http.StatusOK,
+			summaryBody:   `{"totalMonthlyCredits":30}`,
+			wantMonthly:   true,
+		},
+		{
+			name:          "summary upstream error",
+			summaryStatus: http.StatusInternalServerError,
+		},
+		{
+			name:          "summary reports no consumed credits",
+			summaryStatus: http.StatusOK,
+			summaryBody:   `{"totalMonthlyCredits":0}`,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/alpha/billing/credits":
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = w.Write([]byte(creditsBody))
+				case "/alpha/usage/summary":
+					w.WriteHeader(tt.summaryStatus)
+					_, _ = w.Write([]byte(tt.summaryBody))
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer ts.Close()
+
+			SetHostCaller(nil)
+			SetDefaultHTTPClient(ts.Client())
+			defer SetDefaultHTTPClient(&http.Client{Timeout: 15 * time.Second})
+
+			accounts := QueryCommandCodeAccounts(context.Background(), ts.URL, []Credential{{APIKey: "user-good-AAAA"}}, "", "", now)
+			if len(accounts) != 1 {
+				t.Fatalf("len(accounts) = %d, want 1", len(accounts))
+			}
+			acc := accounts[0]
+			if !acc.OK || acc.Windows == nil {
+				t.Fatalf("account = %+v, want a successful account with windows", acc)
+			}
+			if !tt.wantMonthly {
+				if acc.Windows.Monthly != nil {
+					t.Errorf("Monthly = %+v, want nil", acc.Windows.Monthly)
+				}
+				if acc.State != StateOnline {
+					t.Errorf("State = %q, want %q", acc.State, StateOnline)
+				}
+				return
+			}
+			m := acc.Windows.Monthly
+			if m == nil {
+				t.Fatal("Monthly = nil, want a derived window")
+			}
+			if m.Used != "30.00" || m.Cap != "1030.00" || m.Remaining != "1000.00" {
+				t.Errorf("monthly money = %s/%s/%s, want 30.00/1030.00/1000.00", m.Used, m.Cap, m.Remaining)
+			}
+			if m.Percent != 2.91 {
+				t.Errorf("monthly percent = %v, want 2.91", m.Percent)
+			}
+			if m.ResetAt != "" || m.ResetInSeconds != 0 {
+				t.Errorf("monthly reset = %q/%d, want empty (upstream has no billing reset)", m.ResetAt, m.ResetInSeconds)
+			}
+		})
+	}
+}
+
+// State thresholds: <80 online, >=80 warning, exceeded/100% exceeded.
+func TestQueryCommandCodeAccounts_StateThresholds(t *testing.T) {
+	now := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+
+	tests := []struct {
+		name     string
+		used     float64
+		exceeded bool
+		want     string
+	}{
+		{name: "79 percent is online", used: 12.64, want: StateOnline},
+		{name: "80 percent warns", used: 12.8, want: StateWarning},
+		{name: "100 percent with exceeded flag", used: 16, exceeded: true, want: StateExceeded},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			body := mockCCAccountsCreditsJSON(now, tt.used, tt.exceeded)
+			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/alpha/billing/credits" {
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = w.Write([]byte(body))
+					return
+				}
+				w.WriteHeader(http.StatusInternalServerError)
+			}))
+			defer ts.Close()
+
+			SetHostCaller(nil)
+			SetDefaultHTTPClient(ts.Client())
+			defer SetDefaultHTTPClient(&http.Client{Timeout: 15 * time.Second})
+
+			accounts := QueryCommandCodeAccounts(context.Background(), ts.URL, []Credential{{APIKey: "user-good-AAAA"}}, "", "", now)
+			if len(accounts) != 1 {
+				t.Fatalf("len(accounts) = %d, want 1", len(accounts))
+			}
+			if !accounts[0].OK {
+				t.Fatalf("account = %+v, want OK=true", accounts[0])
+			}
+			if accounts[0].State != tt.want {
+				t.Errorf("State = %q (rolling_5h percent %v), want %q", accounts[0].State, accounts[0].Windows.Rolling5h.Percent, tt.want)
+			}
+		})
+	}
+}
+
+// No account struct may express a cross-account aggregate.
+func TestAccountQueries_NoAggregateKeys(t *testing.T) {
+	now := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	creditsBody := mockCCAccountsCreditsJSON(now, 8, false)
+	openCodeBody := mockOpencodeAccountsUsageJSON(now)
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/alpha/billing/credits":
+			_, _ = w.Write([]byte(creditsBody))
+		case "/alpha/usage/summary":
+			_, _ = w.Write([]byte(`{"totalMonthlyCredits":30}`))
+		case "/usage":
+			_, _ = w.Write([]byte(openCodeBody))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer ts.Close()
+
+	SetHostCaller(nil)
+	SetDefaultHTTPClient(ts.Client())
+	defer SetDefaultHTTPClient(&http.Client{Timeout: 15 * time.Second})
+
+	accounts := QueryCommandCodeAccounts(context.Background(), ts.URL, []Credential{{APIKey: "user-good-AAAA"}}, "", "", now)
+	accounts = append(accounts, QueryOpenCodeAccounts(context.Background(), ts.URL, []Credential{{APIKey: "oc_sk_good-2222"}}, "", now)...)
+	if len(accounts) != 2 {
+		t.Fatalf("len(accounts) = %d, want 2", len(accounts))
+	}
+
+	raw, err := json.Marshal(accounts)
+	if err != nil {
+		t.Fatalf("marshal accounts: %v", err)
+	}
+	if re := regexp.MustCompile(`"(total|subtotal|overall|worst|sum)`); re.Match(raw) {
+		t.Errorf("serialized accounts contain an aggregate key: %s", raw)
+	}
+}
+
+// OpenCode: per-credential isolation, percent-only windows (no money fields),
+// masked key ids and per-account state.
+func TestQueryOpenCodeAccounts_IsolationAndPercentOnlyWindows(t *testing.T) {
+	now := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	usageBody := mockOpencodeAccountsUsageJSON(now)
+
+	var seenAuth []string
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/usage" {
+			t.Errorf("unexpected path %s, want /usage", r.URL.Path)
+			http.NotFound(w, r)
+			return
+		}
+		auth := r.Header.Get("Authorization")
+		seenAuth = append(seenAuth, auth)
+		if auth == "Bearer oc_sk_bad-9999" {
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`{"error":"invalid api key LEAKY_BODY"}`))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(usageBody))
+	}))
+	defer ts.Close()
+
+	SetHostCaller(nil)
+	SetDefaultHTTPClient(ts.Client())
+	defer SetDefaultHTTPClient(&http.Client{Timeout: 15 * time.Second})
+
+	creds := []Credential{
+		{APIKey: "oc_sk_good-1111", Label: "key-A"},
+		{APIKey: "oc_sk_bad-9999"},
+	}
+	accounts := QueryOpenCodeAccounts(context.Background(), ts.URL, creds, "", now)
+	if len(accounts) != 2 {
+		t.Fatalf("len(accounts) = %d, want 2", len(accounts))
+	}
+	if got, want := strings.Join(seenAuth, ","), "Bearer oc_sk_good-1111,Bearer oc_sk_bad-9999"; got != want {
+		t.Errorf("credential query order = %q, want %q", got, want)
+	}
+
+	good := accounts[0]
+	if !good.OK || good.State != StateOnline {
+		t.Errorf("accounts[0] = %+v, want OK=true state=online", good)
+	}
+	if good.KeyID != MaskAPIKey("oc_sk_good-1111") {
+		t.Errorf("accounts[0].KeyID = %q, want masked key id", good.KeyID)
+	}
+	if good.Label != "key-A" {
+		t.Errorf("accounts[0].Label = %q, want configured label", good.Label)
+	}
+	if good.AsOf != now.Format(time.RFC3339) {
+		t.Errorf("accounts[0].AsOf = %q, want %q", good.AsOf, now.Format(time.RFC3339))
+	}
+	if good.Windows == nil || good.Windows.Rolling5h == nil || good.Windows.Weekly == nil || good.Windows.Monthly == nil {
+		t.Fatalf("accounts[0].Windows = %+v, want all three windows", good.Windows)
+	}
+	if good.Windows.Rolling5h.Percent != 4 || good.Windows.Weekly.Percent != 46 || good.Windows.Monthly.Percent != 23 {
+		t.Errorf("percents = %v/%v/%v, want 4/46/23",
+			good.Windows.Rolling5h.Percent, good.Windows.Weekly.Percent, good.Windows.Monthly.Percent)
+	}
+	if good.Windows.Rolling5h.Status != "ok" {
+		t.Errorf("rolling_5h status = %q, want ok", good.Windows.Rolling5h.Status)
+	}
+	if good.Windows.Rolling5h.ResetAt != now.Add(2*time.Hour).Format(time.RFC3339) {
+		t.Errorf("rolling_5h reset_at = %q, want the upstream reset time", good.Windows.Rolling5h.ResetAt)
+	}
+	if good.Windows.Rolling5h.ResetInSeconds != 7200 {
+		t.Errorf("rolling_5h reset_in_seconds = %d, want 7200", good.Windows.Rolling5h.ResetInSeconds)
+	}
+
+	winRaw, err := json.Marshal(good.Windows)
+	if err != nil {
+		t.Fatalf("marshal windows: %v", err)
+	}
+	for _, moneyKey := range []string{`"used"`, `"cap"`, `"remaining"`} {
+		if strings.Contains(string(winRaw), moneyKey) {
+			t.Errorf("opencode windows carry money field %s: %s", moneyKey, winRaw)
+		}
+	}
+
+	bad := accounts[1]
+	if bad.OK || bad.State != StateError {
+		t.Errorf("accounts[1] = %+v, want OK=false state=error", bad)
+	}
+	if bad.StatusCode != http.StatusUnauthorized {
+		t.Errorf("accounts[1].StatusCode = %d, want 401", bad.StatusCode)
+	}
+	if bad.Error != "opencode upstream returned 401: check opencode_api_key" {
+		t.Errorf("accounts[1].Error = %q, want the check-opencode_api_key hint", bad.Error)
+	}
+
+	raw, err := json.Marshal(accounts)
+	if err != nil {
+		t.Fatalf("marshal accounts: %v", err)
+	}
+	for _, leak := range []string{"oc_sk_good-1111", "oc_sk_bad-9999", "LEAKY_BODY"} {
+		if strings.Contains(string(raw), leak) {
+			t.Errorf("serialized accounts leak %q: %s", leak, raw)
+		}
+	}
+}
+
+// OpenCode state thresholds: <80 online, >=80 warning, 100%/status exceeded.
+func TestQueryOpenCodeAccounts_StateThresholds(t *testing.T) {
+	now := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+
+	tests := []struct {
+		name    string
+		percent float64
+		status  string
+		want    string
+	}{
+		{name: "79 percent is online", percent: 79, status: "ok", want: StateOnline},
+		{name: "80 percent warns", percent: 80, status: "ok", want: StateWarning},
+		{name: "100 percent is exceeded", percent: 100, status: "ok", want: StateExceeded},
+		{name: "upstream exceeded status wins", percent: 10, status: "exceeded", want: StateExceeded},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			body := fmt.Sprintf(`{"usage":{"rolling":{"status":%q,"percent":%v}}}`, tt.status, tt.percent)
+			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(body))
+			}))
+			defer ts.Close()
+
+			SetHostCaller(nil)
+			SetDefaultHTTPClient(ts.Client())
+			defer SetDefaultHTTPClient(&http.Client{Timeout: 15 * time.Second})
+
+			accounts := QueryOpenCodeAccounts(context.Background(), ts.URL, []Credential{{APIKey: "oc_sk_good-1111"}}, "", now)
+			if len(accounts) != 1 {
+				t.Fatalf("len(accounts) = %d, want 1", len(accounts))
+			}
+			if !accounts[0].OK {
+				t.Fatalf("account = %+v, want OK=true", accounts[0])
+			}
+			if accounts[0].State != tt.want {
+				t.Errorf("State = %q, want %q", accounts[0].State, tt.want)
+			}
+		})
 	}
 }
