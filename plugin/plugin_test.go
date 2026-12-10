@@ -46,16 +46,22 @@ api_base: "https://custom-api.commandcode.ai"
 		t.Errorf("Capabilities.ManagementAPI = false, want true")
 	}
 
-	// Verify config fields (v0.5.0: 5 → 6, adds commandcode_api_key)
-	if len(reg.Metadata.ConfigFields) != 6 {
-		t.Fatalf("ConfigFields len = %d, want 6", len(reg.Metadata.ConfigFields))
+	// Verify config fields (v0.6.0: 6 → 11, adds per-credential lists + DeepSeek)
+	if len(reg.Metadata.ConfigFields) != 11 {
+		t.Fatalf("ConfigFields len = %d, want 11", len(reg.Metadata.ConfigFields))
 	}
 	fieldNames := map[string]bool{}
 	for _, f := range reg.Metadata.ConfigFields {
 		fieldNames[f.Name] = true
 	}
-	if !fieldNames["session_token"] || !fieldNames["commandcode_api_key"] || !fieldNames["api_base"] || !fieldNames["opencode_api_key"] || !fieldNames["opencode_api_keys"] || !fieldNames["opencode_api_base"] {
-		t.Errorf("ConfigFields missing expected fields: %+v", reg.Metadata.ConfigFields)
+	for _, name := range []string{
+		"session_token", "commandcode_api_key", "commandcode_api_keys", "api_base",
+		"opencode_api_key", "opencode_api_keys", "opencode_api_base",
+		"deepseek_api_key", "deepseek_api_keys", "deepseek_api_base", "state_dir",
+	} {
+		if !fieldNames[name] {
+			t.Errorf("ConfigFields missing %q: %+v", name, reg.Metadata.ConfigFields)
+		}
 	}
 
 	// Verify config parsed

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"time"
 
 	"gopkg.in/yaml.v3"
 )
@@ -13,37 +14,79 @@ import (
 const (
 	PluginID       = "commandcode"
 	PluginName     = "commandcode"
-	PluginVersion  = "0.5.0"
+	PluginVersion  = "0.6.0"
 	PluginAuthor   = "zgs225"
 	PluginRepo     = "https://github.com/zgs225/cliproxy-plugin-commandcode"
 	PluginLogo     = "https://raw.githubusercontent.com/zgs225/cliproxy-plugin-commandcode/main/assets/logo.svg"
 	SchemaVersion1 = 1
 )
 
+// Defaults for the DeepSeek balance sampler / history store (v0.6.0).
+const (
+	DefaultStateDir                 = "/CLIProxyAPI/plugins/.state"
+	DefaultDeepSeekSampleInterval   = 5 * time.Minute
+	DefaultDeepSeekPointGranularity = 15 * time.Minute
+	DefaultDeepSeekHistoryDays      = 45
+	minSampleInterval               = time.Minute
+)
+
 // PluginConfig holds the runtime configuration parsed from YAML.
+//
+// v0.6.0 renders one independent card per credential, so every provider keeps
+// a Credential slice (CommandCodeCreds/OpenCodeCreds/DeepSeekCreds). The legacy
+// scalar fields stay as a fallback: list > scalar > session_token.
 type PluginConfig struct {
-	mu                sync.RWMutex
-	SessionToken      string   `yaml:"session_token" json:"session_token"`
-	CommandCodeAPIKey string   `yaml:"commandcode_api_key" json:"commandcode_api_key"`
-	APIBase           string   `yaml:"api_base" json:"api_base"`
-	OpenCodeAPIKey    string   `yaml:"opencode_api_key" json:"opencode_api_key"`
-	OpenCodeAPIKeys   []string `yaml:"opencode_api_keys" json:"opencode_api_keys"`
-	OpenCodeAPIBase   string   `yaml:"opencode_api_base" json:"opencode_api_base"`
+	mu sync.RWMutex
+
+	SessionToken      string
+	CommandCodeAPIKey string
+	CommandCodeCreds  []Credential
+	APIBase           string
+
+	OpenCodeAPIKey  string
+	OpenCodeCreds   []Credential
+	OpenCodeAPIBase string
+
+	DeepSeekAPIKey   string
+	DeepSeekCreds    []Credential
+	DeepSeekAPIBase  string
+	StateDir         string
+	SampleInterval   time.Duration
+	PointGranularity time.Duration
+	HistoryDays      int
 }
 
-// UpdateFromYAML updates the configuration from raw YAML bytes.
+// configYAML is the YAML shape of plugins.configs.commandcode. Every field is a
+// pointer so a reconfigure that omits a field keeps the previous value.
+type configYAML struct {
+	SessionToken      *string         `yaml:"session_token"`
+	CommandCodeAPIKey *string         `yaml:"commandcode_api_key"`
+	CommandCodeKeys   *CredentialList `yaml:"commandcode_api_keys"`
+	APIBase           *string         `yaml:"api_base"`
+
+	OpenCodeAPIKey  *string         `yaml:"opencode_api_key"`
+	OpenCodeKeys    *CredentialList `yaml:"opencode_api_keys"`
+	OpenCodeAPIBase *string         `yaml:"opencode_api_base"`
+
+	DeepSeekAPIKey   *string         `yaml:"deepseek_api_key"`
+	DeepSeekKeys     *CredentialList `yaml:"deepseek_api_keys"`
+	DeepSeekAPIBase  *string         `yaml:"deepseek_api_base"`
+	StateDir         *string         `yaml:"state_dir"`
+	SampleInterval   *string         `yaml:"deepseek_sample_interval"`
+	PointGranularity *string         `yaml:"deepseek_point_granularity"`
+	HistoryDays      *int            `yaml:"deepseek_history_days"`
+}
+
+// UpdateFromYAML updates the configuration from raw YAML bytes. Fields absent
+// from the YAML keep their current value, so a partial reconfigure cannot wipe
+// credentials. Empty strings clear a scalar credential (documented behaviour:
+// whitespace-only = clear); credential lists are replaced only when present and
+// non-empty after normalisation.
 func (c *PluginConfig) UpdateFromYAML(raw []byte) error {
 	if len(raw) == 0 {
 		return nil
 	}
-	var tmp struct {
-		SessionToken      string   `yaml:"session_token"`
-		CommandCodeAPIKey string   `yaml:"commandcode_api_key"`
-		APIBase           string   `yaml:"api_base"`
-		OpenCodeAPIKey    string   `yaml:"opencode_api_key"`
-		OpenCodeAPIKeys   []string `yaml:"opencode_api_keys"`
-		OpenCodeAPIBase   string   `yaml:"opencode_api_base"`
-	}
+	var tmp configYAML
 	if err := yaml.Unmarshal(raw, &tmp); err != nil {
 		return fmt.Errorf("unmarshal config_yaml: %w", err)
 	}
@@ -51,38 +94,119 @@ func (c *PluginConfig) UpdateFromYAML(raw []byte) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	if tmp.SessionToken != "" {
-		c.SessionToken = ExtractSessionToken(tmp.SessionToken)
+	if tmp.SessionToken != nil {
+		c.SessionToken = ExtractSessionToken(*tmp.SessionToken)
 	}
-	if tmp.CommandCodeAPIKey != "" {
+	if tmp.CommandCodeAPIKey != nil {
 		// Provider API key is a plain Bearer token; do not run it through
 		// ExtractSessionToken (that is Command Code cookie specific).
-		c.CommandCodeAPIKey = strings.TrimSpace(tmp.CommandCodeAPIKey)
+		c.CommandCodeAPIKey = strings.TrimSpace(*tmp.CommandCodeAPIKey)
 	}
-	if tmp.APIBase != "" {
-		c.APIBase = strings.TrimRight(tmp.APIBase, "/")
+	if creds := normalizeCredentialList(tmp.CommandCodeKeys); len(creds) > 0 {
+		c.CommandCodeCreds = creds
+	} else if tmp.CommandCodeKeys != nil && c.CommandCodeAPIKey != "" {
+		// Explicit empty list + scalar still configured: keep the scalar path.
+		c.CommandCodeCreds = nil
 	}
-	if tmp.OpenCodeAPIKey != "" {
-		// OpenCode API key is a plain Bearer token; do not run it through
-		// ExtractSessionToken (that is Command Code cookie specific).
-		c.OpenCodeAPIKey = strings.TrimSpace(tmp.OpenCodeAPIKey)
+	if tmp.APIBase != nil {
+		c.APIBase = strings.TrimRight(strings.TrimSpace(*tmp.APIBase), "/")
 	}
-	// Merge rule: opencode_api_keys (YAML list) wins when non-empty after
-	// trimming/dedup; otherwise opencode_api_key (scalar) degrades to a
-	// single-key list; both empty means no keys.
-	c.OpenCodeAPIKeys = normalizeOpenCodeKeys(tmp.OpenCodeAPIKeys)
-	if len(c.OpenCodeAPIKeys) == 0 {
-		if single := strings.TrimSpace(tmp.OpenCodeAPIKey); single != "" {
-			c.OpenCodeAPIKeys = []string{single}
+
+	if tmp.OpenCodeAPIKey != nil {
+		c.OpenCodeAPIKey = strings.TrimSpace(*tmp.OpenCodeAPIKey)
+	}
+	if creds := normalizeCredentialList(tmp.OpenCodeKeys); len(creds) > 0 {
+		c.OpenCodeCreds = creds
+	}
+	if tmp.OpenCodeAPIBase != nil {
+		c.OpenCodeAPIBase = strings.TrimRight(strings.TrimSpace(*tmp.OpenCodeAPIBase), "/")
+	}
+
+	if tmp.DeepSeekAPIKey != nil {
+		c.DeepSeekAPIKey = strings.TrimSpace(*tmp.DeepSeekAPIKey)
+	}
+	if creds := normalizeCredentialList(tmp.DeepSeekKeys); len(creds) > 0 {
+		c.DeepSeekCreds = creds
+	}
+	if tmp.DeepSeekAPIBase != nil {
+		c.DeepSeekAPIBase = strings.TrimRight(strings.TrimSpace(*tmp.DeepSeekAPIBase), "/")
+	}
+	if tmp.StateDir != nil {
+		if dir := strings.TrimSpace(*tmp.StateDir); dir != "" {
+			c.StateDir = dir
 		}
 	}
-	if tmp.OpenCodeAPIBase != "" {
-		c.OpenCodeAPIBase = strings.TrimRight(tmp.OpenCodeAPIBase, "/")
+	if tmp.SampleInterval != nil {
+		c.SampleInterval = parseInterval(*tmp.SampleInterval, c.SampleInterval, true)
 	}
+	if tmp.PointGranularity != nil {
+		c.PointGranularity = parseInterval(*tmp.PointGranularity, c.PointGranularity, false)
+	}
+	if tmp.HistoryDays != nil {
+		c.HistoryDays = clampInt(*tmp.HistoryDays, 1, 365)
+	}
+
 	if c.APIBase == "" {
 		c.APIBase = DefaultAPIBase
 	}
 	return nil
+}
+
+// parseInterval parses a duration string; "0" disables the sampler when
+// allowDisable is true (granularity is never disabled, only clamped).
+func parseInterval(raw string, current time.Duration, allowDisable bool) time.Duration {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return current
+	}
+	if s == "0" {
+		if allowDisable {
+			return 0
+		}
+		return minSampleInterval
+	}
+	d, err := time.ParseDuration(s)
+	if err != nil || d <= 0 {
+		return current
+	}
+	if d < minSampleInterval {
+		return minSampleInterval
+	}
+	return d
+}
+
+func clampInt(v, lo, hi int) int {
+	if v < lo {
+		return lo
+	}
+	if v > hi {
+		return hi
+	}
+	return v
+}
+
+// normalizeOpenCodeKeys trims each key, drops empties and de-dups while
+// preserving the original order (v0.4.0 helper kept for the legacy handlers).
+func normalizeOpenCodeKeys(keys []string) []string {
+	out := make([]string, 0, len(keys))
+	seen := make(map[string]bool, len(keys))
+	for _, k := range keys {
+		k = strings.TrimSpace(k)
+		if k == "" || seen[k] {
+			continue
+		}
+		seen[k] = true
+		out = append(out, k)
+	}
+	return out
+}
+
+// normalizeCredentialList trims, drops empties and de-dups (first wins).
+func normalizeCredentialList(l *CredentialList) []Credential {
+	if l == nil {
+		return nil
+	}
+	return l.Normalized()
 }
 
 // GetSessionToken safely returns the session token.
@@ -90,15 +214,6 @@ func (c *PluginConfig) GetSessionToken() string {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	return c.SessionToken
-}
-
-// GetCommandCodeAPIKey safely returns the configured Command Code Provider
-// API key. When non-empty, usage queries go through the /alpha endpoints
-// with Bearer auth instead of the session-cookie /internal endpoints.
-func (c *PluginConfig) GetCommandCodeAPIKey() string {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	return c.CommandCodeAPIKey
 }
 
 // SetSessionToken safely sets the session token.
@@ -118,6 +233,29 @@ func (c *PluginConfig) GetAPIBase() string {
 	return c.APIBase
 }
 
+// GetCommandCodeAPIKey safely returns the configured Command Code Provider API
+// key scalar (legacy single-credential path).
+func (c *PluginConfig) GetCommandCodeAPIKey() string {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.CommandCodeAPIKey
+}
+
+// GetCommandCodeCreds returns the Command Code credential list. Precedence:
+// commandcode_api_keys > commandcode_api_key > session_token (the caller turns
+// a session token into a cookie credential). The returned slice is a copy.
+func (c *PluginConfig) GetCommandCodeCreds() []Credential {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if len(c.CommandCodeCreds) > 0 {
+		return append([]Credential(nil), c.CommandCodeCreds...)
+	}
+	if c.CommandCodeAPIKey != "" {
+		return []Credential{{APIKey: c.CommandCodeAPIKey}}
+	}
+	return nil
+}
+
 // GetOpenCodeAPIKey safely returns the single configured OpenCode Go API key
 // (scalar opencode_api_key field; kept for backward compatibility).
 func (c *PluginConfig) GetOpenCodeAPIKey() string {
@@ -126,42 +264,36 @@ func (c *PluginConfig) GetOpenCodeAPIKey() string {
 	return c.OpenCodeAPIKey
 }
 
-// GetOpenCodeAPIKeys safely returns the configured OpenCode Go API keys.
-// The list field wins; when it is empty the scalar OpenCodeAPIKey degrades
-// to a single-key list (same merge rule as UpdateFromYAML). The returned
-// slice is a copy; callers may not mutate it.
-func (c *PluginConfig) GetOpenCodeAPIKeys() []string {
+// GetOpenCodeCreds returns the OpenCode Go credential list: list wins, else the
+// scalar degrades to a single-key list. The returned slice is a copy.
+func (c *PluginConfig) GetOpenCodeCreds() []Credential {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	if len(c.OpenCodeAPIKeys) > 0 {
-		out := make([]string, len(c.OpenCodeAPIKeys))
-		copy(out, c.OpenCodeAPIKeys)
-		return out
+	if len(c.OpenCodeCreds) > 0 {
+		return append([]Credential(nil), c.OpenCodeCreds...)
 	}
 	if c.OpenCodeAPIKey != "" {
-		return []string{c.OpenCodeAPIKey}
+		return []Credential{{APIKey: c.OpenCodeAPIKey}}
 	}
 	return nil
 }
 
-// normalizeOpenCodeKeys trims each key, drops empties and dedups while
-// preserving the original order.
-func normalizeOpenCodeKeys(keys []string) []string {
-	out := make([]string, 0, len(keys))
-	seen := make(map[string]bool, len(keys))
-	for _, k := range keys {
-		k = strings.TrimSpace(k)
-		if k == "" || seen[k] {
-			continue
-		}
-		seen[k] = true
-		out = append(out, k)
+// GetOpenCodeAPIKeys returns the OpenCode Go API keys as plain strings,
+// preserving the v0.4.0 getter contract.
+func (c *PluginConfig) GetOpenCodeAPIKeys() []string {
+	creds := c.GetOpenCodeCreds()
+	if len(creds) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(creds))
+	for _, cred := range creds {
+		out = append(out, cred.APIKey)
 	}
 	return out
 }
 
-// GetOpenCodeAPIBase safely returns the OpenCode Go API base URL,
-// falling back to DefaultOpenCodeAPIBase when unset.
+// GetOpenCodeAPIBase safely returns the OpenCode Go API base URL, falling back
+// to DefaultOpenCodeAPIBase when unset.
 func (c *PluginConfig) GetOpenCodeAPIBase() string {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
@@ -169,6 +301,74 @@ func (c *PluginConfig) GetOpenCodeAPIBase() string {
 		return DefaultOpenCodeAPIBase
 	}
 	return c.OpenCodeAPIBase
+}
+
+// GetDeepSeekAPIKey returns the scalar DeepSeek key (legacy single-account).
+func (c *PluginConfig) GetDeepSeekAPIKey() string {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.DeepSeekAPIKey
+}
+
+// GetDeepSeekCreds returns the DeepSeek credential list: list wins, else the
+// scalar degrades to a single-key list. The returned slice is a copy.
+func (c *PluginConfig) GetDeepSeekCreds() []Credential {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if len(c.DeepSeekCreds) > 0 {
+		return append([]Credential(nil), c.DeepSeekCreds...)
+	}
+	if c.DeepSeekAPIKey != "" {
+		return []Credential{{APIKey: c.DeepSeekAPIKey}}
+	}
+	return nil
+}
+
+// GetDeepSeekAPIBase returns the DeepSeek API base URL.
+func (c *PluginConfig) GetDeepSeekAPIBase() string {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.DeepSeekAPIBase == "" {
+		return DefaultDeepSeekAPIBase
+	}
+	return c.DeepSeekAPIBase
+}
+
+// GetStateDir returns the directory holding the balance history file.
+func (c *PluginConfig) GetStateDir() string {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.StateDir == "" {
+		return DefaultStateDir
+	}
+	return c.StateDir
+}
+
+// GetSampleInterval returns the background sampling interval (0 = disabled).
+func (c *PluginConfig) GetSampleInterval() time.Duration {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.SampleInterval
+}
+
+// GetPointGranularity returns the minimum spacing between persisted points.
+func (c *PluginConfig) GetPointGranularity() time.Duration {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.PointGranularity <= 0 {
+		return DefaultDeepSeekPointGranularity
+	}
+	return c.PointGranularity
+}
+
+// GetHistoryDays returns the history retention in days.
+func (c *PluginConfig) GetHistoryDays() int {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.HistoryDays <= 0 {
+		return DefaultDeepSeekHistoryDays
+	}
+	return c.HistoryDays
 }
 
 // Plugin encapsulates the Command Code plugin instance.
@@ -189,9 +389,24 @@ func DefaultPlugin() *Plugin {
 func NewPlugin() *Plugin {
 	return &Plugin{
 		config: &PluginConfig{
-			APIBase: DefaultAPIBase,
+			APIBase:          DefaultAPIBase,
+			DeepSeekAPIBase:  DefaultDeepSeekAPIBase,
+			StateDir:         DefaultStateDir,
+			SampleInterval:   DefaultDeepSeekSampleInterval,
+			PointGranularity: DefaultDeepSeekPointGranularity,
+			HistoryDays:      DefaultDeepSeekHistoryDays,
 		},
 	}
+}
+
+// Config returns the plugin configuration (used by tests and the sampler).
+func (p *Plugin) Config() *PluginConfig {
+	return p.config
+}
+
+// Shutdown stops background work (the DeepSeek balance sampler).
+func (p *Plugin) Shutdown() {
+	StopDeepSeekSampler()
 }
 
 // HandleMethod dispatches an ABI call to the corresponding handler.
@@ -202,6 +417,7 @@ func (p *Plugin) HandleMethod(method string, requestBytes []byte) ([]byte, error
 	case "plugin.reconfigure":
 		return p.handleReconfigure(requestBytes)
 	case "plugin.quiesce", "plugin.shutdown":
+		p.Shutdown()
 		return OkEnvelope(map[string]any{"shutdown": true})
 
 	case "management.register":
@@ -221,6 +437,8 @@ func (p *Plugin) handleRegister(raw []byte) ([]byte, error) {
 			_ = p.config.UpdateFromYAML(req.ConfigYAML)
 		}
 	}
+	// Start (or re-sync) the balance sampler with the current credentials.
+	StartDeepSeekSampler(p.config)
 	return OkEnvelope(Registration{
 		SchemaVersion: SchemaVersion1,
 		Metadata: Metadata{
@@ -233,12 +451,17 @@ func (p *Plugin) handleRegister(raw []byte) ([]byte, error) {
 				{
 					Name:        "session_token",
 					Type:        "string",
-					Description: "Command Code session token (__Secure-commandcode_prod_.session_token cookie value)",
+					Description: "Command Code session token (__Secure-commandcode_prod_.session_token cookie value). Legacy fallback: only used when no commandcode_api_key(s) are configured",
 				},
 				{
 					Name:        "commandcode_api_key",
 					Type:        "string",
-					Description: "Command Code Provider API key (user_…); when set, usage queries go through the /alpha endpoints with Bearer auth — no session cookie needed",
+					Description: "Command Code Provider API key (user_…), single-account fallback. Usage goes through the /alpha endpoints with Bearer auth",
+				},
+				{
+					Name:        "commandcode_api_keys",
+					Type:        "string",
+					Description: "Command Code Provider API keys as a YAML list; each entry becomes its own card. Entries may be strings or {api_key, label}",
 				},
 				{
 					Name:        "api_base",
@@ -253,12 +476,32 @@ func (p *Plugin) handleRegister(raw []byte) ([]byte, error) {
 				{
 					Name:        "opencode_api_keys",
 					Type:        "string",
-					Description: "OpenCode Go API keys as a YAML list (e.g. opencode_api_keys: [\"sk-KEY1\", \"sk-KEY2\"]); takes precedence over opencode_api_key",
+					Description: "OpenCode Go API keys as a YAML list; each entry becomes its own card. Entries may be strings or {api_key, label}",
 				},
 				{
 					Name:        "opencode_api_base",
 					Type:        "string",
 					Description: "OpenCode Go API base URL (default: https://opencode.ai/zen/go/v1)",
+				},
+				{
+					Name:        "deepseek_api_key",
+					Type:        "string",
+					Description: "DeepSeek official API key (sk-…), single-account fallback for the balance card",
+				},
+				{
+					Name:        "deepseek_api_keys",
+					Type:        "string",
+					Description: "DeepSeek official API keys as a YAML list; each entry becomes its own balance card. Entries may be strings or {api_key, label}",
+				},
+				{
+					Name:        "deepseek_api_base",
+					Type:        "string",
+					Description: "DeepSeek API base URL (default: https://api.deepseek.com)",
+				},
+				{
+					Name:        "state_dir",
+					Type:        "string",
+					Description: "Directory for the DeepSeek balance history file (default: /CLIProxyAPI/plugins/.state); sampled balances back the consumption estimate",
 				},
 			},
 		},

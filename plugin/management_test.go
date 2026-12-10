@@ -683,7 +683,7 @@ func TestHandleManagement_AllUsage_CCUpstreamDown_OpenCodeAll401(t *testing.T) {
 	cfg := &PluginConfig{
 		SessionToken:    "configured-token",
 		APIBase:         ts.URL,
-		OpenCodeAPIKeys: []string{"sk-bad-AAAA", "sk-bad-BBBB"},
+		OpenCodeCreds:   []Credential{{APIKey: "sk-bad-AAAA"}, {APIKey: "sk-bad-BBBB"}},
 		OpenCodeAPIBase: ts.URL,
 	}
 
@@ -737,7 +737,7 @@ func TestHandleManagement_AllUsage_CCUpstreamDown_OpenCodeOneOK(t *testing.T) {
 	cfg := &PluginConfig{
 		SessionToken:    "configured-token",
 		APIBase:         ts.URL,
-		OpenCodeAPIKeys: []string{"sk-good-AAAA", "sk-bad-BBBB"},
+		OpenCodeCreds:   []Credential{{APIKey: "sk-good-AAAA"}, {APIKey: "sk-bad-BBBB"}},
 		OpenCodeAPIBase: ts.URL,
 	}
 

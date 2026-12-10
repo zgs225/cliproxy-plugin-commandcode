@@ -9,6 +9,7 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -525,4 +526,81 @@ func DecodeBase64OrRaw(in []byte) []byte {
 		return decoded
 	}
 	return in
+}
+
+// ---------------------------------------------------------------------------
+// v0.6.0: per-credential account queries (one Account per credential).
+// ---------------------------------------------------------------------------
+
+// FormatMoney renders a money float as a fixed 2-decimal string ("12.50").
+// Money crossing the JSON boundary is a string so the page can format it
+// without binary-float surprises.
+func FormatMoney(v float64) string {
+	if math.IsNaN(v) || math.IsInf(v, 0) {
+		return "0.00"
+	}
+	return strconv.FormatFloat(math.Round(v*100)/100, 'f', 2, 64)
+}
+
+// LabelForKey returns the account card title: the configured label when set,
+// else the masked key id.
+func LabelForKey(label, keyID string) string {
+	if l := strings.TrimSpace(label); l != "" {
+		return l
+	}
+	return keyID
+}
+
+// QueryCommandCodeAccounts queries Command Code usage once per credential and
+// returns one Account per credential, in input order.
+//
+// Per credential:
+//   - cred.APIKey != ""  -> /alpha endpoints with `Authorization: Bearer <key>`
+//     (long-lived Provider API key, v0.5.0 path);
+//   - cred.APIKey == ""  -> legacy session-cookie /internal endpoints using
+//     sessionToken (only possible for the single synthesized credential).
+//
+// Each account carries key_id (MaskAPIKey), label (cred.Label or key_id), plan,
+// credits (money strings), the three windows (rolling_5h/weekly/monthly, money
+// strings + percent), as_of and state. State mapping:
+//   - Query+parse OK, any window exceeded -> StateExceeded
+//   - else any window >= 80% -> StateWarning, else StateOnline
+//   - 401/403 -> StateError with "…: check commandcode_api_key" (never echo the
+//     upstream body), other non-200 -> StateError, transport/parse -> StateOffline.
+//
+// A single credential's failure must be isolated to its own Account. No field
+// may aggregate across accounts.
+//
+// TODO(batch1-SA-Usage): implement (reuse executeUsageQuery-equivalent logic
+// and doUpstreamRequest; the monthly window comes from the credits response plus
+// the optional usage summary, exactly as formatMonthlyWindow does today).
+func QueryCommandCodeAccounts(ctx context.Context, apiBase string, creds []Credential, sessionToken, hostCallbackID string, now time.Time) []Account {
+	_ = ctx
+	_ = apiBase
+	_ = creds
+	_ = sessionToken
+	_ = hostCallbackID
+	_ = now
+	return nil
+}
+
+// QueryOpenCodeAccounts queries OpenCode Go usage once per credential and
+// returns one Account per credential, in input order.
+//
+// Per credential: GET {apiBase}/usage with `Authorization: Bearer <key>`,
+// windows rolling_5h/weekly/monthly (percent + status + reset_at/in_seconds,
+// no money fields). key_id = MaskAPIKey(key), label = cred.Label or key_id.
+// State mapping: exceeded/percent>=100 -> StateExceeded, >=80 -> StateWarning,
+// else StateOnline; 401 -> StateError ("…: check opencode_api_key" when 401,
+// "upstream NNN" otherwise); transport/parse failure -> StateOffline.
+// Failures are isolated per credential; no cross-account aggregation.
+//
+// TODO(batch1-SA-Usage): implement.
+func QueryOpenCodeAccounts(ctx context.Context, apiBase string, creds []Credential, hostCallbackID string, now time.Time) []Account {
+	_ = ctx
+	_ = apiBase
+	_ = creds
+	_ = hostCallbackID
+	_ = now
+	return nil
 }
