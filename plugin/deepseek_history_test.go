@@ -738,3 +738,302 @@ func TestDeepSeekStoreSpendForecast(t *testing.T) {
 		t.Errorf("used-up balance produced a forecast: %+v", spend)
 	}
 }
+
+// dsTestWindowNow is the fixed "now" for the window-fact tests: a local
+// evening, so today's window is neither tiny nor full. The tests must never
+// depend on time.Now().
+func dsTestWindowNow() time.Time {
+	return time.Date(2026, 12, 10, 20, 25, 0, 0, time.Local)
+}
+
+// dsTestLocalMidnight is the local midnight of t (today's window start).
+func dsTestLocalMidnight(t time.Time) time.Time {
+	local := t.In(time.Local)
+	return time.Date(local.Year(), local.Month(), local.Day(), 0, 0, 0, 0, time.Local)
+}
+
+// dsTestCheckWindowAmounts asserts the v0.6.2 invariant: every windows.<w>.amount
+// is byte-identical to its flat counterpart, and Complete still mirrors the
+// last_30d coverage.
+func dsTestCheckWindowAmounts(t *testing.T, spend *SpendData) {
+	t.Helper()
+	if spend.Windows == nil {
+		t.Fatal("Spend returned no windows")
+	}
+	pairs := []struct {
+		name string
+		flat string
+		w    SpendWindow
+	}{
+		{"today", spend.Today, spend.Windows.Today},
+		{"last_7d", spend.Last7d, spend.Windows.Week},
+		{"last_30d", spend.Last30d, spend.Windows.Month},
+	}
+	for _, p := range pairs {
+		if p.w.Amount != p.flat {
+			t.Errorf("windows.%s.amount = %q, flat field = %q", p.name, p.w.Amount, p.flat)
+		}
+	}
+	if spend.Complete != spend.Windows.Month.Covered {
+		t.Errorf("Complete = %v, windows.last_30d.covered = %v", spend.Complete, spend.Windows.Month.Covered)
+	}
+}
+
+func TestDeepSeekStoreSpendWindowsCoverage(t *testing.T) {
+	now := dsTestWindowNow()
+	todayStart := dsTestLocalMidnight(now)
+	start7 := now.Add(-7 * 24 * time.Hour)
+	start30 := now.Add(-30 * 24 * time.Hour)
+
+	type sample struct {
+		at    time.Time
+		total string
+	}
+	type wantWindow struct {
+		amount    string
+		covered   bool
+		since     time.Time // zero when covered
+		spanHours float64
+		startAt   time.Time
+	}
+	type wantSet struct {
+		today, week, month wantWindow
+	}
+
+	// A series that only starts inside the last week covers today (a sample
+	// before local midnight is the baseline) but not 7d/30d. Because coverage
+	// is monotone in the window length, 7d and 30d can only be uncovered
+	// together, and then they share the same first sample.
+	shortSince := time.Date(2026, 12, 9, 23, 0, 0, 0, time.Local)
+
+	tests := []struct {
+		name         string
+		samples      []sample
+		want         wantSet
+		wantComplete bool
+	}{
+		{
+			name: "short series covers today only",
+			samples: []sample{
+				{at: shortSince, total: "50.00"},
+				{at: todayStart.Add(10 * time.Hour), total: "45.00"},
+				{at: todayStart.Add(20 * time.Hour), total: "44.50"},
+			},
+			want: wantSet{
+				today: wantWindow{amount: "5.50", covered: true, spanHours: 20.42, startAt: todayStart},
+				week:  wantWindow{amount: "5.50", covered: false, since: shortSince, spanHours: 21.42, startAt: start7},
+				month: wantWindow{amount: "5.50", covered: false, since: shortSince, spanHours: 21.42, startAt: start30},
+			},
+			wantComplete: false,
+		},
+		{
+			name: "series starting today covers nothing",
+			samples: []sample{
+				{at: todayStart.Add(10 * time.Hour), total: "45.00"},
+				{at: todayStart.Add(20 * time.Hour), total: "44.50"},
+			},
+			want: wantSet{
+				today: wantWindow{amount: "0.50", covered: false, since: todayStart.Add(10 * time.Hour), spanHours: 10.42, startAt: todayStart},
+				week:  wantWindow{amount: "0.50", covered: false, since: todayStart.Add(10 * time.Hour), spanHours: 10.42, startAt: start7},
+				month: wantWindow{amount: "0.50", covered: false, since: todayStart.Add(10 * time.Hour), spanHours: 10.42, startAt: start30},
+			},
+			wantComplete: false,
+		},
+		{
+			name: "series crossing 30d covers every window",
+			samples: []sample{
+				{at: now.Add(-40 * 24 * time.Hour), total: "100.00"},
+				{at: now.Add(-time.Hour), total: "90.00"},
+			},
+			want: wantSet{
+				today: wantWindow{amount: "10.00", covered: true, spanHours: 20.42, startAt: todayStart},
+				week:  wantWindow{amount: "10.00", covered: true, spanHours: 168, startAt: start7},
+				month: wantWindow{amount: "10.00", covered: true, spanHours: 720, startAt: start30},
+			},
+			wantComplete: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			store := dsTestNewStore(t, time.Minute, DefaultDeepSeekHistoryDays)
+			samples := make([]dsSample, 0, len(tt.samples))
+			for _, s := range tt.samples {
+				samples = append(samples, dsSample{at: s.at, total: s.total})
+			}
+			dsTestRecordAll(t, store, "sk-win", "CNY", samples)
+
+			spend := store.Spend("sk-win", "CNY", "¥", now)
+			if spend == nil {
+				t.Fatal("Spend returned nil")
+			}
+			dsTestCheckWindowAmounts(t, spend)
+			if spend.Complete != tt.wantComplete {
+				t.Errorf("Complete = %v, want %v", spend.Complete, tt.wantComplete)
+			}
+
+			cases := []struct {
+				name string
+				got  SpendWindow
+				want wantWindow
+			}{
+				{"today", spend.Windows.Today, tt.want.today},
+				{"last_7d", spend.Windows.Week, tt.want.week},
+				{"last_30d", spend.Windows.Month, tt.want.month},
+			}
+			for _, c := range cases {
+				if c.got.Amount != c.want.amount {
+					t.Errorf("%s.amount = %q, want %q", c.name, c.got.Amount, c.want.amount)
+				}
+				if c.got.Covered != c.want.covered {
+					t.Errorf("%s.covered = %v, want %v", c.name, c.got.Covered, c.want.covered)
+				}
+				if c.got.SpanHours != c.want.spanHours {
+					t.Errorf("%s.span_hours = %v, want %v", c.name, c.got.SpanHours, c.want.spanHours)
+				}
+				if want := c.want.startAt.UTC().Format(time.RFC3339); c.got.StartAt != want {
+					t.Errorf("%s.start_at = %q, want %q", c.name, c.got.StartAt, want)
+				}
+				if _, err := time.Parse(time.RFC3339, c.got.StartAt); err != nil {
+					t.Errorf("%s.start_at is not RFC3339: %q", c.name, c.got.StartAt)
+				}
+				if c.want.covered {
+					if c.got.Since != "" {
+						t.Errorf("%s.since = %q, want empty when covered", c.name, c.got.Since)
+					}
+					continue
+				}
+				if want := c.want.since.UTC().Format(time.RFC3339); c.got.Since != want {
+					t.Errorf("%s.since = %q, want %q", c.name, c.got.Since, want)
+				}
+				if _, err := time.Parse(time.RFC3339, c.got.Since); err != nil {
+					t.Errorf("%s.since is not RFC3339: %q", c.name, c.got.Since)
+				}
+			}
+			// The short-series fixture is the documented v0.6.2 scenario:
+			// today covered, 7d/30d honest estimates.
+			if tt.name == "short series covers today only" {
+				if !spend.Windows.Today.Covered || spend.Windows.Week.Covered || spend.Windows.Month.Covered {
+					t.Errorf("unexpected coverage pattern: %+v", spend.Windows)
+				}
+			}
+		})
+	}
+}
+
+func TestDeepSeekStoreSpendWindowsZeroAmounts(t *testing.T) {
+	now := dsTestWindowNow()
+	store := dsTestNewStore(t, time.Minute, DefaultDeepSeekHistoryDays)
+	dsTestRecordAll(t, store, "sk-topup", "CNY", []dsSample{
+		{at: now.Add(-time.Hour), total: "5.00"},
+		{at: now.Add(-30 * time.Minute), total: "10.00"},
+	})
+
+	spend := store.Spend("sk-topup", "CNY", "¥", now)
+	if spend == nil {
+		t.Fatal("Spend returned nil")
+	}
+	dsTestCheckWindowAmounts(t, spend)
+	windows := map[string]SpendWindow{
+		"today":    spend.Windows.Today,
+		"last_7d":  spend.Windows.Week,
+		"last_30d": spend.Windows.Month,
+	}
+	for name, w := range windows {
+		if w.Amount != "0.00" {
+			t.Errorf("%s.amount = %q, want \"0.00\"", name, w.Amount)
+		}
+	}
+	if spend.Today != "0.00" || spend.Last7d != "0.00" || spend.Last30d != "0.00" {
+		t.Errorf("flat fields = %q/%q/%q, want 0.00", spend.Today, spend.Last7d, spend.Last30d)
+	}
+}
+
+func TestDeepSeekStoreSpendWindowsJSON(t *testing.T) {
+	now := dsTestWindowNow()
+	todayStart := dsTestLocalMidnight(now)
+	store := dsTestNewStore(t, time.Minute, DefaultDeepSeekHistoryDays)
+	dsTestRecordAll(t, store, "sk-json", "CNY", []dsSample{
+		{at: todayStart.Add(-time.Hour), total: "50.00"},
+		{at: todayStart.Add(10 * time.Hour), total: "45.00"},
+	})
+
+	spend := store.Spend("sk-json", "CNY", "¥", now)
+	if spend == nil {
+		t.Fatal("Spend returned nil")
+	}
+	raw, err := json.Marshal(spend)
+	if err != nil {
+		t.Fatalf("marshal spend: %v", err)
+	}
+
+	var payload map[string]any
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		t.Fatalf("unmarshal spend: %v", err)
+	}
+	windows, ok := payload["windows"].(map[string]any)
+	if !ok {
+		t.Fatalf("payload has no windows object: %s", raw)
+	}
+	for _, key := range []string{"today", "last_7d", "last_30d"} {
+		win, ok := windows[key].(map[string]any)
+		if !ok {
+			t.Fatalf("windows.%s missing: %s", key, raw)
+		}
+		for _, field := range []string{"amount", "covered", "span_hours", "start_at"} {
+			if _, ok := win[field]; !ok {
+				t.Errorf("windows.%s.%s missing: %s", key, field, raw)
+			}
+		}
+		// covered ⇒ since is omitted; the fixture leaves today covered and
+		// 7d/30d estimated.
+		_, hasSince := win["since"]
+		if key == "today" && hasSince {
+			t.Errorf("windows.today.since must be omitted when covered: %s", raw)
+		}
+		if key != "today" && !hasSince {
+			t.Errorf("windows.%s.since missing when not covered: %s", key, raw)
+		}
+	}
+
+	// No aggregate-style field names anywhere in the payload (contract ban).
+	var keys []string
+	var walk func(v any)
+	walk = func(v any) {
+		switch node := v.(type) {
+		case map[string]any:
+			for k, child := range node {
+				keys = append(keys, k)
+				walk(child)
+			}
+		case []any:
+			for _, child := range node {
+				walk(child)
+			}
+		}
+	}
+	walk(payload)
+	for _, key := range keys {
+		lower := strings.ToLower(key)
+		for _, banned := range []string{"total", "subtotal", "overall", "worst", "sum"} {
+			if strings.Contains(lower, banned) {
+				t.Errorf("aggregate-style key %q in spend payload: %s", key, raw)
+			}
+		}
+	}
+
+	// The payload decodes back into the frozen contract with identical amounts.
+	var decoded SpendData
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatalf("unmarshal into SpendData: %v", err)
+	}
+	if decoded.Windows == nil {
+		t.Fatal("decoded Windows is nil")
+	}
+	dsTestCheckWindowAmounts(t, &decoded)
+	if decoded.Windows.Week.Covered != spend.Windows.Week.Covered ||
+		decoded.Windows.Month.SpanHours != spend.Windows.Month.SpanHours ||
+		decoded.Windows.Today.StartAt != spend.Windows.Today.StartAt {
+		t.Errorf("windows round-trip mismatch: %+v vs %+v", decoded.Windows, spend.Windows)
+	}
+}

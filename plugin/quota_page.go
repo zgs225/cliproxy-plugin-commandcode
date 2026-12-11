@@ -13,7 +13,7 @@ const QuotaPageHTML = `<!doctype html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>用量配额 · QuotaCard v0.6.1</title>
+<title>用量配额 · QuotaCard v0.6.2</title>
 <style>
 :root{
   --sp-1:4px; --sp-2:8px; --sp-3:12px; --sp-4:16px; --sp-5:24px; --sp-6:32px;
@@ -159,6 +159,8 @@ main{margin-top:var(--sp-4)}
 .spend-cell + .spend-cell{border-left:1px solid var(--line);padding-left:var(--sp-3)}
 .kv-k{font-size:var(--fs-xs);color:var(--fg-dim);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .kv-v{font-size:var(--fs-lg);font-weight:600;white-space:nowrap}
+/* v0.6.2: coverage line under an estimated (partly observed) spend window. */
+.spend-hint{font-size:var(--fs-xs);color:var(--fg-muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0;line-height:1.4}
 .ds-meta{font-size:var(--fs-sm);color:var(--fg-dim);margin-top:auto;overflow-wrap:anywhere}
 
 /* ---------- footer ---------- */
@@ -249,7 +251,7 @@ details .set-group{display:flex;flex-direction:column;gap:var(--sp-2)}
         <path d="M12 8.4 15.6 12 12 15.6 8.4 12Z" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round" opacity=".5"></path>
       </svg>
       <span class="brand-title">用量配额</span>
-      <span class="chip-version">v0.6.1</span>
+      <span class="chip-version">v0.6.2</span>
     </div>
     <span class="updated" id="lastUpdated" aria-live="polite"></span>
     <div class="head-tools">
@@ -394,6 +396,13 @@ details .set-group{display:flex;flex-direction:column;gap:var(--sp-2)}
     { key: "rolling_5h", label: "5 小时", dur: 5 * 3600 },
     { key: "weekly", label: "每周", dur: 7 * 86400 },
     { key: "monthly", label: "每月", dur: 0 }
+  ];
+  /* DeepSeek balance-delta windows (v0.6.2). Keys mirror spend.windows and the
+     legacy flat spend fields, so one code path serves both payload shapes. */
+  const SPEND_WINDOW_DEFS = [
+    { key: "today", label: "今日", whole: "今日" },
+    { key: "last_7d", label: "近 7 天", whole: "7 天" },
+    { key: "last_30d", label: "近 30 天", whole: "30 天" }
   ];
   const STATE_META = {
     online: { text: "正常", tone: "ok" },
@@ -646,6 +655,90 @@ details .set-group{display:flex;flex-direction:column;gap:var(--sp-2)}
     return parts.join(" · ");
   }
 
+  /* ---------- DeepSeek spend windows (v0.6.2 honest coverage) ---------- */
+
+  /* Hours observed since a series-level timestamp (v0.6.1 fallback only). */
+  function spanFromSince(since) {
+    const at = parseTime(since);
+    if (at === null) return null;
+    return Math.max(0, (nowMs() - at) / 3600000);
+  }
+
+  /* One unit for the hint line: 覆盖 40 分钟 / 覆盖 12.0 小时 / 覆盖 12.0 天.
+     Rounded values pick the unit, so 23.99h reads 覆盖 1.0 天, never 覆盖 24.0 小时. */
+  function spanText(hours) {
+    if (!isFinite(hours)) return "";
+    const mins = Math.max(1, Math.round(hours * 60));
+    if (hours < 1 && mins < 60) return "覆盖 " + mins + " 分钟";
+    if (hours < 24) {
+      const h = round1(hours);
+      if (h < 24) return "覆盖 " + (h < 1 ? 1 : h).toFixed(1) + " 小时";
+    }
+    return "覆盖 " + round1(hours / 24).toFixed(1) + " 天";
+  }
+
+  /* Same span with two decimals for the title (仅 11.98 小时 / 仅 11.98 天). */
+  function spanTitle(hours) {
+    if (hours < 24) return "仅 " + hours.toFixed(2) + " 小时";
+    return "仅 " + (hours / 24).toFixed(2) + " 天";
+  }
+
+  /* Resolve one window for rendering. v0.6.2 payloads carry the windows object;
+     a v0.6.1 payload replayed from localStorage.quota_last_all (or an older
+     backend) only has the flat sums plus complete/covered_since, and an
+     incomplete series makes all three windows estimates. */
+  function spendWindowOf(spend, key) {
+    if (!spend) return null;
+    const wins = spend.windows;
+    const raw = wins && typeof wins === "object" ? wins[key] : null;
+    if (raw && typeof raw === "object") {
+      return {
+        amount: raw.amount,
+        covered: raw.covered === true,
+        since: raw.since,
+        span: typeof raw.span_hours === "number" ? raw.span_hours : null,
+        startAt: raw.start_at
+      };
+    }
+    const covered = spend.complete === true;
+    const since = spend.covered_since;
+    return {
+      amount: spend[key],
+      covered: covered,
+      since: covered ? "" : since,
+      span: covered ? null : spanFromSince(since),
+      startAt: ""
+    };
+  }
+
+  /* Hint text + title for a window that is only partly observed. whole names
+     the window without the 近/日 prefix, so the title reads "不是完整 30 天". */
+  function spendHint(win, whole) {
+    if (!win || win.covered || win.span === null) return null;
+    const at = parseTime(win.since);
+    const lead = at === null ? "采样覆盖不足" : "采样覆盖不足：自 " + fmtAbs(at) + " 起";
+    return {
+      text: spanText(win.span),
+      title: lead + "，" + spanTitle(win.span) + "，不是完整 " + whole + "（余额差分估算）"
+    };
+  }
+
+  /* One spend cell: the sum, an ≈ prefix when only part of the window was
+     observed, and the coverage hint underneath. spend === null keeps the
+     plain "-" (no ≈, no hint). */
+  function spendCell(label, whole, win, sym) {
+    const value = fmtMoney(sym, win ? win.amount : null);
+    const approx = win !== null && win.covered === false && value !== "-";
+    const row = kv(label, approx ? "≈" + value : value, "spend-cell");
+    const hint = approx ? spendHint(win, whole) : null;
+    if (hint) {
+      const note = h("span", "spend-hint", hint.text);
+      note.title = hint.title;
+      row.appendChild(note);
+    }
+    return row;
+  }
+
   function deepseekBody(account) {
     const body = h("div", "ds");
     const bal = account.balance || {};
@@ -681,9 +774,10 @@ details .set-group{display:flex;flex-direction:column;gap:var(--sp-2)}
     }
 
     const spendGrid = h("div", "ds-spend");
-    spendGrid.appendChild(kv("今日", fmtMoney(sym, spend ? spend.today : null), "spend-cell"));
-    spendGrid.appendChild(kv("近 7 天", fmtMoney(sym, spend ? spend.last_7d : null), "spend-cell"));
-    spendGrid.appendChild(kv("近 30 天", fmtMoney(sym, spend ? spend.last_30d : null), "spend-cell"));
+    for (let i = 0; i < SPEND_WINDOW_DEFS.length; i++) {
+      const def = SPEND_WINDOW_DEFS[i];
+      spendGrid.appendChild(spendCell(def.label, def.whole, spendWindowOf(spend, def.key), sym));
+    }
     body.appendChild(spendGrid);
 
     const meta = spendMeta(spend);

@@ -213,6 +213,9 @@ deepseek_api_keys: [{api_key: "sk-x", label: "主号"}]      # 对象数组（ke
   - 窗口行：`5 小时 / 每周 / 每月` + 6px 轨道 + 百分比（1 位小数）+ `2小时49分后`；缺失窗口整行不渲染（不再画 0% 空条）。
   - 轨道上唯一标记是**时间进度**（仅 5 小时/每周可推导时长时绘制），`title` 给出 `额度 x% · 时间已过 y%（消耗快于/慢于时间）`。
   - DeepSeek 卡是余额形态：余额 hero + 预计用尽 + 今日/7天/30天 + `日均 / 采样点 / 覆盖自`；**不画假的百分比进度条**。
+  - v0.6.2 诚实窗口：某个窗口的采样没覆盖到窗口起点时，金额前加 `≈`（`≈¥0.28`），下方小字
+    `.spend-hint` 写明实际覆盖（`覆盖 11.98 小时`），`title` 给出 `采样覆盖不足：自 2026-12-10 20:25 起，
+    仅 11.98 小时，不是完整 30 天（余额差分估算）`；覆盖完整后 `≈` 与提示自动消失。
   - 失败卡只显示状态与 `last_success`：`offline / error` 不渲染进度条，也不显示任何金额（绝不显示 0）。
   - 资源页只依赖本插件响应，不读取 CPA 的 usage 统计。
 
@@ -263,7 +266,15 @@ deepseek_api_keys: [{api_key: "sk-x", label: "主号"}]      # 对象数组（ke
     "points": 412, "covered_since": "2025-12-18T00:00:00Z",
     "complete": true,                        // 窗口是否被采样完整覆盖
     "topup_seen": false,                     // 期间检测到余额上升（充值）
-    "basis": "balance-delta"                 // 消费的计算口径
+    "basis": "balance-delta",                // 消费的计算口径
+    // v0.6.2：三个窗口各自的覆盖事实（amount 与上面扁平字段逐字相等）
+    "windows": {
+      "today":     {"amount": "1.20",  "covered": true,  "span_hours": 20.42, "start_at": "2025-12-17T16:00:00Z"},
+      "last_7d":   {"amount": "8.40",  "covered": false, "since": "2026-01-08T02:11:00Z",
+                     "span_hours": 12.0, "start_at": "2025-12-11T01:00:00Z"},
+      "last_30d":  {"amount": "31.20", "covered": false, "since": "2026-01-08T02:11:00Z",
+                     "span_hours": 12.0, "start_at": "2025-12-18T00:00:00Z"}
+    }
   }
 }
 ```
@@ -284,7 +295,7 @@ Account 字段说明：
 | `credits` | object | 仅 Command Code：`monthly` / `opensource` / `available`，金额字符串 |
 | `windows` | object | Command Code / OpenCode Go：`rolling_5h` / `weekly` / `monthly`；OC 只有 `percent`/`status`/`reset_*` |
 | `balance` | object | 仅 DeepSeek：`available` + `entries[]`（`currency`/`symbol`/`total`/`granted`/`topped_up`）+ `primary_currency` |
-| `spend` | object | 仅 DeepSeek：余额差分派生的消费与趋势，`basis` 固定 `balance-delta` |
+| `spend` | object | 仅 DeepSeek：余额差分派生的消费与趋势，`basis` 固定 `balance-delta`；v0.6.2 新增 `windows.{today,last_7d,last_30d}`（各带 `amount`/`covered`/`since`/`span_hours`/`start_at`）供页面判断是否标注 `≈` |
 
 **设计规则**：`Account` 里不允许出现 `total` / `subtotal` / `overall` / `worst` / `sum` 这类跨凭据字段。多账号是**并列展示**，不是求和；同一 DeepSeek 账号下的多个 key 也各自一张卡（余额相同）。
 

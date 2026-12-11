@@ -474,20 +474,52 @@ type BalanceData struct {
 
 // SpendData is the DeepSeek derived consumption (balance-delta basis) for the
 // primary currency.
+//
+// v0.6.2 adds Windows: the same three sums, each carrying its own coverage
+// facts, so a client can mark an incomplete window as an estimate instead of
+// presenting a partial sum as a settled figure. The flat fields stay for
+// backward compatibility and must keep carrying the same (covered-part) sums.
 type SpendData struct {
-	Currency     string `json:"currency"`
-	Symbol       string `json:"symbol"`
-	Today        string `json:"today"`
-	Last7d       string `json:"last_7d"`
-	Last30d      string `json:"last_30d"`
-	PerDay       string `json:"per_day,omitempty"`
-	RunsOutAt    string `json:"runs_out_at,omitempty"`
-	RunsOutDays  int    `json:"runs_out_days,omitempty"`
-	Points       int    `json:"points"`
-	CoveredSince string `json:"covered_since,omitempty"`
-	Complete     bool   `json:"complete"`
-	TopupSeen    bool   `json:"topup_seen"`
-	Basis        string `json:"basis"`
+	Currency     string        `json:"currency"`
+	Symbol       string        `json:"symbol"`
+	Today        string        `json:"today"`
+	Last7d       string        `json:"last_7d"`
+	Last30d      string        `json:"last_30d"`
+	PerDay       string        `json:"per_day,omitempty"`
+	RunsOutAt    string        `json:"runs_out_at,omitempty"`
+	RunsOutDays  int           `json:"runs_out_days,omitempty"`
+	Points       int           `json:"points"`
+	CoveredSince string        `json:"covered_since,omitempty"`
+	Complete     bool          `json:"complete"`
+	TopupSeen    bool          `json:"topup_seen"`
+	Basis        string        `json:"basis"`
+	Windows      *SpendWindows `json:"windows,omitempty"`
+}
+
+// SpendWindow is one derived window plus the facts needed to label it honestly.
+//   - Amount is always the sum over the sampled part of the window (it never
+//     claims to be a settled bill).
+//   - Covered is true only when a sample exists at or before StartAt, i.e. the
+//     whole window was observed. When false, Amount is the sum from Since to
+//     now and the client must mark it as an estimate (~) and say how long it
+//     actually covers (SpanHours).
+//   - SpanHours is the number of hours inside the window that were observed:
+//     the full window length when Covered, otherwise now-Since.
+//   - StartAt and Since are RFC3339 UTC (empty Since when Covered).
+type SpendWindow struct {
+	Amount    string  `json:"amount"`
+	Covered   bool    `json:"covered"`
+	Since     string  `json:"since,omitempty"`
+	SpanHours float64 `json:"span_hours"`
+	StartAt   string  `json:"start_at"`
+}
+
+// SpendWindows groups the three windows so each one carries its own coverage.
+// The JSON keys mirror the flat SpendData fields (today / last_7d / last_30d).
+type SpendWindows struct {
+	Today SpendWindow `json:"today"`
+	Week  SpendWindow `json:"last_7d"`
+	Month SpendWindow `json:"last_30d"`
 }
 
 // Account is one credential's independent card. No field aggregates across

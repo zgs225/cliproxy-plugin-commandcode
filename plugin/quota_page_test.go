@@ -87,6 +87,56 @@ func TestQuotaPageColdFailureState(t *testing.T) {
 	}
 }
 
+// TestQuotaPageSpendWindowHonesty pins the v0.6.2 honest spend rendering: the
+// three DeepSeek cells read spend.windows (today / last_7d / last_30d) instead
+// of trusting the flat sums, an uncovered window gets the ≈ prefix plus a
+// spend-hint line carrying the full explanation, and payloads without
+// `windows` (v0.6.1 localStorage cache / older backend) fall back to the flat
+// fields with top-level complete + covered_since.
+func TestQuotaPageSpendWindowHonesty(t *testing.T) {
+	// (a) windows read path and the estimate marker.
+	for _, needle := range []string{
+		"spend.windows",
+		"wins[key]",
+		"span_hours",
+		"start_at",
+		`{ key: "today", label: "今日", whole: "今日" }`,
+		`{ key: "last_7d", label: "近 7 天", whole: "7 天" }`,
+		`{ key: "last_30d", label: "近 30 天", whole: "30 天" }`,
+		`不是完整 " + whole + "（余额差分估算）`,
+		"≈",
+	} {
+		if !strings.Contains(QuotaPageHTML, needle) {
+			t.Errorf("QuotaPageHTML is missing spend-window read path %q", needle)
+		}
+	}
+
+	// (b) the coverage hint: element + CSS rule + copy.
+	for _, needle := range []string{
+		`h("span", "spend-hint"`,
+		".spend-hint{",
+		"覆盖 ",
+		"分钟",
+		"采样覆盖不足",
+		"余额差分估算",
+	} {
+		if !strings.Contains(QuotaPageHTML, needle) {
+			t.Errorf("QuotaPageHTML is missing spend hint %q", needle)
+		}
+	}
+
+	// (c) v0.6.1 fallback branch (no windows: flat sums + series coverage).
+	for _, needle := range []string{
+		"spanFromSince",
+		"spend.complete === true",
+		"spend.covered_since",
+	} {
+		if !strings.Contains(QuotaPageHTML, needle) {
+			t.Errorf("QuotaPageHTML is missing legacy spend fallback %q", needle)
+		}
+	}
+}
+
 // TestGetQuotaPageHTMLReturnsPage ensures the accessor serves exactly the
 // embedded bytes (the management route sends these as the response body).
 func TestGetQuotaPageHTMLReturnsPage(t *testing.T) {

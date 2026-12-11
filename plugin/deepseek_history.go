@@ -497,6 +497,49 @@ func deepSeekWindowSpend(points []balancePoint, start time.Time) (spend float64,
 	return spend, topup, len(points) - first
 }
 
+// deepSeekRound2 rounds to 2 decimals (span_hours is a coarse fact, not a
+// measurement of the sampler's jitter).
+func deepSeekRound2(v float64) float64 {
+	return math.Round(v*100) / 100
+}
+
+// deepSeekWindowFacts builds one SpendWindow for the window starting at start.
+// amount is the already formatted sum of the same window, so windows.<w>.amount
+// and the flat SpendData field can never disagree.
+//
+// Covered = a sample exists at or before start (the baseline that makes the
+// whole window measurable). Otherwise Since is the first sample inside the
+// window and the span is now-Since, i.e. "how much of the window we actually
+// observed". points must be sorted by At ascending.
+func deepSeekWindowFacts(points []balancePoint, start, now time.Time, amount string) SpendWindow {
+	startUnix := start.Unix()
+	w := SpendWindow{
+		Amount:  amount,
+		StartAt: start.UTC().Format(time.RFC3339),
+	}
+	covered := false
+	var since int64
+	for i := range points {
+		if points[i].At <= startUnix {
+			covered = true
+			continue
+		}
+		since = points[i].At // first sample after the window start
+		break
+	}
+	if covered {
+		w.Covered = true
+		w.SpanHours = deepSeekRound2(now.Sub(start).Hours())
+		return w
+	}
+	if since > 0 {
+		sinceAt := time.Unix(since, 0)
+		w.Since = sinceAt.UTC().Format(time.RFC3339)
+		w.SpanHours = deepSeekRound2(now.Sub(sinceAt).Hours())
+	}
+	return w
+}
+
 // deepSeekTrend is the OLS consumption forecast for one series.
 type deepSeekTrend struct {
 	PerDay      float64
@@ -582,7 +625,9 @@ func deepSeekFitTrend(points []balancePoint, now time.Time) (deepSeekTrend, bool
 // A rise (top-up/refund) contributes 0 and sets TopupSeen. Today is measured
 // from local midnight of now, plus rolling 7d/30d windows. When the series does
 // not reach the window start, Complete=false and CoveredSince reports the first
-// point time. per_day / runs_out_at / runs_out_days follow magpie's model: OLS
+// point time. Windows (v0.6.2) repeats the three sums with per-window coverage
+// facts: covered, the first observed sample (Since) and the observed span.
+// per_day / runs_out_at / runs_out_days follow magpie's model: OLS
 // over the last 7 days, requiring >=3 points spanning >=24h, forecast capped at
 // 365 days, no forecast when the last total is <= 0 (caller renders "exhausted").
 func (s *DeepSeekStore) Spend(keyID, currency, symbol string, now time.Time) *SpendData {
@@ -617,17 +662,28 @@ func (s *DeepSeekStore) Spend(keyID, currency, symbol string, now time.Time) *Sp
 	weekSpend, _, _ := deepSeekWindowSpend(points, start7)
 	monthSpend, monthTopup, monthPoints := deepSeekWindowSpend(points, start30)
 
+	// Format each sum exactly once and reuse the string for both the flat field
+	// and windows.<w>.amount (contract: they must be byte-identical).
+	todayAmount := FormatMoney(todaySpend)
+	weekAmount := FormatMoney(weekSpend)
+	monthAmount := FormatMoney(monthSpend)
+
 	out := &SpendData{
 		Currency:     currency,
 		Symbol:       deepSeekCurrencySymbol(currency),
-		Today:        FormatMoney(todaySpend),
-		Last7d:       FormatMoney(weekSpend),
-		Last30d:      FormatMoney(monthSpend),
+		Today:        todayAmount,
+		Last7d:       weekAmount,
+		Last30d:      monthAmount,
 		Points:       monthPoints,
 		Complete:     points[0].At <= start30.Unix(),
 		TopupSeen:    monthTopup,
 		Basis:        spendBasisBalanceDelta,
 		CoveredSince: "",
+		Windows: &SpendWindows{
+			Today: deepSeekWindowFacts(points, todayStart, now, todayAmount),
+			Week:  deepSeekWindowFacts(points, start7, now, weekAmount),
+			Month: deepSeekWindowFacts(points, start30, now, monthAmount),
+		},
 	}
 	if sym := strings.TrimSpace(symbol); sym != "" {
 		out.Symbol = sym
