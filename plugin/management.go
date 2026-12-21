@@ -13,12 +13,13 @@ import (
 const (
 	pathCommandCodeUsage = "/plugins/commandcode/usage"
 	pathOpenCodeUsage    = "/plugins/commandcode/opencode/usage"
+	pathOpenKodoUsage    = "/plugins/commandcode/openkodo/usage"
 	pathDeepSeekUsage    = "/plugins/commandcode/deepseek/usage"
 	pathAllProviders     = "/plugins/commandcode/all"
 )
 
 // quotaResourceDescription is the menu description of the browser page.
-const quotaResourceDescription = "Command Code + OpenCode Go + DeepSeek 官方 用量与限额卡片"
+const quotaResourceDescription = "Command Code + OpenCode Go + OpenKodo + DeepSeek 官方 用量与限额卡片"
 
 // RegisterManagement handles management.register method.
 //
@@ -40,14 +41,18 @@ func RegisterManagement() (ManagementRegistrationResponse, error) {
 				"Query OpenCode Go usage windows as one independent account card per configured key"),
 			route(http.MethodPost, pathOpenCodeUsage,
 				"Query OpenCode Go usage with per-request opencode_api_keys / opencode_api_key overrides"),
+			route(http.MethodGet, pathOpenKodoUsage,
+				"Query OpenKodo usage windows and request guardrails as one independent account card per configured key"),
+			route(http.MethodPost, pathOpenKodoUsage,
+				"Query OpenKodo usage with per-request openkodo_api_keys / openkodo_api_key overrides"),
 			route(http.MethodGet, pathDeepSeekUsage,
 				"Query DeepSeek official balance and derived spend as one independent account card per configured key"),
 			route(http.MethodPost, pathDeepSeekUsage,
 				"Query DeepSeek official balance with per-request deepseek_api_keys / deepseek_api_key overrides"),
 			route(http.MethodGet, pathAllProviders,
-				"Query Command Code, OpenCode Go and DeepSeek as independent per-credential account cards (failures isolated per provider)"),
+				"Query Command Code, OpenCode Go, OpenKodo and DeepSeek official as independent per-credential account cards (failures isolated per provider)"),
 			route(http.MethodPost, pathAllProviders,
-				"Query all three providers with per-request credential overrides in the request body"),
+				"Query all four providers with per-request credential overrides in the request body"),
 		},
 		Resources: []ResourceRoute{
 			{
@@ -86,6 +91,8 @@ func HandleManagement(ctx context.Context, req ManagementRequest, cfg *PluginCon
 		provider = ProviderDeepSeek
 	case strings.HasSuffix(path, pathOpenCodeUsage):
 		provider = ProviderOpenCode
+	case strings.HasSuffix(path, pathOpenKodoUsage):
+		provider = ProviderOpenKodo
 	case strings.HasSuffix(path, pathAllProviders):
 		if method != http.MethodGet && method != http.MethodPost {
 			return methodNotAllowedResponse(), nil
@@ -117,6 +124,7 @@ func HandleManagement(ctx context.Context, req ManagementRequest, cfg *PluginCon
 type usageOverride struct {
 	commandCodeKeys []Credential
 	openCodeKeys    []Credential
+	openKodoKeys    []Credential
 	deepSeekKeys    []Credential
 	sessionToken    string
 }
@@ -135,6 +143,8 @@ func parseUsageOverride(req ManagementRequest) usageOverride {
 		CommandCodeAPIKey  string          `json:"commandcode_api_key"`
 		OpenCodeAPIKeys    json.RawMessage `json:"opencode_api_keys"`
 		OpenCodeAPIKey     string          `json:"opencode_api_key"`
+		OpenKodoAPIKeys    json.RawMessage `json:"openkodo_api_keys"`
+		OpenKodoAPIKey     string          `json:"openkodo_api_key"`
 		DeepSeekAPIKeys    json.RawMessage `json:"deepseek_api_keys"`
 		DeepSeekAPIKey     string          `json:"deepseek_api_key"`
 		SessionToken       string          `json:"session_token"`
@@ -146,6 +156,7 @@ func parseUsageOverride(req ManagementRequest) usageOverride {
 
 	ov.commandCodeKeys = credentialOverrides(body.CommandCodeAPIKeys, body.CommandCodeAPIKey)
 	ov.openCodeKeys = credentialOverrides(body.OpenCodeAPIKeys, body.OpenCodeAPIKey)
+	ov.openKodoKeys = credentialOverrides(body.OpenKodoAPIKeys, body.OpenKodoAPIKey)
 	ov.deepSeekKeys = credentialOverrides(body.DeepSeekAPIKeys, body.DeepSeekAPIKey)
 	ov.sessionToken = strings.TrimSpace(body.SessionToken)
 	if ov.sessionToken == "" {
@@ -237,6 +248,8 @@ func providerLabel(provider string) string {
 	switch provider {
 	case ProviderOpenCode:
 		return ProviderLabelOpenCode
+	case ProviderOpenKodo:
+		return ProviderLabelOpenKodo
 	case ProviderDeepSeek:
 		return ProviderLabelDeepSeek
 	default:
@@ -251,6 +264,8 @@ func providerAPIBase(provider string, cfg *PluginConfig) string {
 		switch provider {
 		case ProviderOpenCode:
 			return DefaultOpenCodeAPIBase
+		case ProviderOpenKodo:
+			return DefaultOpenKodoAPIBase
 		case ProviderDeepSeek:
 			return DefaultDeepSeekAPIBase
 		default:
@@ -260,6 +275,8 @@ func providerAPIBase(provider string, cfg *PluginConfig) string {
 	switch provider {
 	case ProviderOpenCode:
 		return cfg.GetOpenCodeAPIBase()
+	case ProviderOpenKodo:
+		return cfg.GetOpenKodoAPIBase()
 	case ProviderDeepSeek:
 		return cfg.GetDeepSeekAPIBase()
 	default:
@@ -273,6 +290,8 @@ func providerNoCredsMessage(provider string) string {
 	switch provider {
 	case ProviderOpenCode:
 		return "no opencode api keys configured. Configure opencode_api_keys (YAML list) or opencode_api_key in the plugin config, or pass opencode_api_keys in the POST body"
+	case ProviderOpenKodo:
+		return "no openkodo api keys configured. Configure openkodo_api_keys (YAML list) or openkodo_api_key in the plugin config, or pass openkodo_api_keys in the POST body"
 	case ProviderDeepSeek:
 		return "no deepseek api keys configured. Configure deepseek_api_keys (YAML list) or deepseek_api_key in the plugin config, or pass deepseek_api_keys in the POST body"
 	default:
@@ -294,6 +313,11 @@ func resolveProviderCredentials(provider string, ov usageOverride, cfg *PluginCo
 		creds = ov.openCodeKeys
 		if len(creds) == 0 && cfg != nil {
 			creds = cfg.GetOpenCodeCreds()
+		}
+	case ProviderOpenKodo:
+		creds = ov.openKodoKeys
+		if len(creds) == 0 && cfg != nil {
+			creds = cfg.GetOpenKodoCreds()
 		}
 	case ProviderDeepSeek:
 		creds = ov.deepSeekKeys
@@ -335,6 +359,8 @@ func queryProvider(ctx context.Context, provider string, ov usageOverride, cfg *
 	switch provider {
 	case ProviderOpenCode:
 		accounts.Accounts = QueryOpenCodeAccounts(ctx, apiBase, creds, hostCallbackID, now)
+	case ProviderOpenKodo:
+		accounts.Accounts = QueryOpenKodoAccounts(ctx, apiBase, creds, hostCallbackID, now)
 	case ProviderDeepSeek:
 		accounts.Accounts = QueryDeepSeekAccounts(ctx, apiBase, creds, DeepSeekStoreFor(cfg), hostCallbackID, now)
 	default:
@@ -376,7 +402,8 @@ func allAccountsFailedMessage(provider string, accounts []Account) string {
 }
 
 // handleProviderUsage serves GET/POST /plugins/commandcode/usage,
-// /plugins/commandcode/opencode/usage and /plugins/commandcode/deepseek/usage.
+// /plugins/commandcode/opencode/usage, /plugins/commandcode/openkodo/usage and
+// /plugins/commandcode/deepseek/usage.
 //
 // Status: >=1 account OK -> 200; credentials configured but every account
 // failed -> 502; no credentials at all -> 400 with the local-missing prefix.
@@ -397,7 +424,7 @@ func handleProviderUsage(ctx context.Context, provider string, req ManagementReq
 
 // handleAllProviders serves GET/POST /plugins/commandcode/all.
 //
-// The three providers are queried sequentially on purpose: the host.http.do
+// The four providers are queried sequentially on purpose: the host.http.do
 // bridge and the shared DeepSeek store are not documented as safe for
 // concurrent use from a single request, so no goroutines are used here.
 //
@@ -408,13 +435,13 @@ func handleAllProviders(ctx context.Context, req ManagementRequest, cfg *PluginC
 	ov := parseUsageOverride(req)
 
 	resp := AllProvidersResponse{
-		Providers: make(map[string]*ProviderAccounts, 3),
-		Errors:    make(map[string]string, 3),
+		Providers: make(map[string]*ProviderAccounts, 4),
+		Errors:    make(map[string]string, 4),
 		UpdatedAt: now.Format(time.RFC3339),
 	}
 
 	localMissing := 0
-	for _, provider := range []string{ProviderCommandCode, ProviderOpenCode, ProviderDeepSeek} {
+	for _, provider := range []string{ProviderCommandCode, ProviderOpenCode, ProviderOpenKodo, ProviderDeepSeek} {
 		accounts := queryProvider(ctx, provider, ov, cfg, req.HostCallbackID, now)
 		resp.Providers[provider] = accounts
 		if accounts.OK {
@@ -450,6 +477,7 @@ func isLocalCredentialError(msg string) bool {
 		"session_token is required",
 		"no commandcode",
 		"no opencode",
+		"no openkodo",
 		"no deepseek",
 	} {
 		if strings.HasPrefix(msg, prefix) {

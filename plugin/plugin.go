@@ -14,7 +14,7 @@ import (
 const (
 	PluginID       = "commandcode"
 	PluginName     = "commandcode"
-	PluginVersion  = "0.6.2"
+	PluginVersion  = "0.7.0"
 	PluginAuthor   = "zgs225"
 	PluginRepo     = "https://github.com/zgs225/cliproxy-plugin-commandcode"
 	PluginLogo     = "https://raw.githubusercontent.com/zgs225/cliproxy-plugin-commandcode/main/assets/logo.svg"
@@ -47,6 +47,10 @@ type PluginConfig struct {
 	OpenCodeCreds   []Credential
 	OpenCodeAPIBase string
 
+	OpenKodoAPIKey  string
+	OpenKodoCreds   []Credential
+	OpenKodoAPIBase string
+
 	DeepSeekAPIKey   string
 	DeepSeekCreds    []Credential
 	DeepSeekAPIBase  string
@@ -67,6 +71,10 @@ type configYAML struct {
 	OpenCodeAPIKey  *string         `yaml:"opencode_api_key"`
 	OpenCodeKeys    *CredentialList `yaml:"opencode_api_keys"`
 	OpenCodeAPIBase *string         `yaml:"opencode_api_base"`
+
+	OpenKodoAPIKey  *string         `yaml:"openkodo_api_key"`
+	OpenKodoKeys    *CredentialList `yaml:"openkodo_api_keys"`
+	OpenKodoAPIBase *string         `yaml:"openkodo_api_base"`
 
 	DeepSeekAPIKey   *string         `yaml:"deepseek_api_key"`
 	DeepSeekKeys     *CredentialList `yaml:"deepseek_api_keys"`
@@ -120,6 +128,16 @@ func (c *PluginConfig) UpdateFromYAML(raw []byte) error {
 	}
 	if tmp.OpenCodeAPIBase != nil {
 		c.OpenCodeAPIBase = strings.TrimRight(strings.TrimSpace(*tmp.OpenCodeAPIBase), "/")
+	}
+
+	if tmp.OpenKodoAPIKey != nil {
+		c.OpenKodoAPIKey = strings.TrimSpace(*tmp.OpenKodoAPIKey)
+	}
+	if creds := normalizeCredentialList(tmp.OpenKodoKeys); len(creds) > 0 {
+		c.OpenKodoCreds = creds
+	}
+	if tmp.OpenKodoAPIBase != nil {
+		c.OpenKodoAPIBase = strings.TrimRight(strings.TrimSpace(*tmp.OpenKodoAPIBase), "/")
 	}
 
 	if tmp.DeepSeekAPIKey != nil {
@@ -303,6 +321,39 @@ func (c *PluginConfig) GetOpenCodeAPIBase() string {
 	return c.OpenCodeAPIBase
 }
 
+// GetOpenKodoAPIKey safely returns the single configured OpenKodo API key
+// (scalar openkodo_api_key field; legacy fallback path).
+func (c *PluginConfig) GetOpenKodoAPIKey() string {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.OpenKodoAPIKey
+}
+
+// GetOpenKodoCreds returns the OpenKodo credential list: list wins, else the
+// scalar degrades to a single-key list. The returned slice is a copy.
+func (c *PluginConfig) GetOpenKodoCreds() []Credential {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if len(c.OpenKodoCreds) > 0 {
+		return append([]Credential(nil), c.OpenKodoCreds...)
+	}
+	if c.OpenKodoAPIKey != "" {
+		return []Credential{{APIKey: c.OpenKodoAPIKey}}
+	}
+	return nil
+}
+
+// GetOpenKodoAPIBase safely returns the OpenKodo API base URL, falling back
+// to DefaultOpenKodoAPIBase when unset.
+func (c *PluginConfig) GetOpenKodoAPIBase() string {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.OpenKodoAPIBase == "" {
+		return DefaultOpenKodoAPIBase
+	}
+	return c.OpenKodoAPIBase
+}
+
 // GetDeepSeekAPIKey returns the scalar DeepSeek key (legacy single-account).
 func (c *PluginConfig) GetDeepSeekAPIKey() string {
 	c.mu.RLock()
@@ -390,6 +441,7 @@ func NewPlugin() *Plugin {
 	return &Plugin{
 		config: &PluginConfig{
 			APIBase:          DefaultAPIBase,
+			OpenKodoAPIBase:  DefaultOpenKodoAPIBase,
 			DeepSeekAPIBase:  DefaultDeepSeekAPIBase,
 			StateDir:         DefaultStateDir,
 			SampleInterval:   DefaultDeepSeekSampleInterval,
@@ -482,6 +534,21 @@ func (p *Plugin) handleRegister(raw []byte) ([]byte, error) {
 					Name:        "opencode_api_base",
 					Type:        "string",
 					Description: "OpenCode Go API base URL (default: https://opencode.ai/zen/go/v1)",
+				},
+				{
+					Name:        "openkodo_api_key",
+					Type:        "string",
+					Description: "OpenKodo API key (single Bearer token; degraded path when openkodo_api_keys is unset)",
+				},
+				{
+					Name:        "openkodo_api_keys",
+					Type:        "string",
+					Description: "OpenKodo API keys as a YAML list; each entry becomes its own card. Entries may be strings or {api_key, label}",
+				},
+				{
+					Name:        "openkodo_api_base",
+					Type:        "string",
+					Description: "OpenKodo API base URL (default: https://api.openkodo.ai)",
 				},
 				{
 					Name:        "deepseek_api_key",

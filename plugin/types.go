@@ -287,6 +287,52 @@ type OpenCodeFormattedWindow struct {
 	ResetInSeconds int64   `json:"reset_in_seconds"`
 }
 
+// OpenKodoUsageResponse reflects GET {openkodo_api_base}/api/plugin/usage.
+// Unknown fields (email, credits_*, usage, ...) are intentionally ignored:
+// they are never parsed into or exposed by the plugin.
+type OpenKodoUsageResponse struct {
+	Plan            string                `json:"plan"`
+	PlanCode        string                `json:"plan_code"`
+	PlanUsedPct     float64               `json:"plan_used_pct"`
+	Window5hUsedPct float64               `json:"window_5h_used_pct"`
+	Window7dUsedPct float64               `json:"window_7d_used_pct"`
+	Resets5hAt      FlexibleTime          `json:"resets_5h_at"`
+	Resets7dAt      FlexibleTime          `json:"resets_7d_at"`
+	PeriodEnd       FlexibleTime          `json:"period_end"`
+	Requests5h      int64                 `json:"requests_5h"`
+	Requests7d      int64                 `json:"requests_7d"`
+	RequestsLimit5h int64                 `json:"requests_limit_5h"`
+	ModelWindow     *OpenKodoModelWindow  `json:"model_window,omitempty"`
+	ModelWindows    []OpenKodoModelWindow `json:"model_windows,omitempty"`
+}
+
+// OpenKodoModelWindow is one per-model request guardrail window.
+type OpenKodoModelWindow struct {
+	Model string `json:"model"`
+	Used  int64  `json:"used"`
+	Limit int64  `json:"limit"`
+}
+
+// OpenKodoDetails is the OpenKodo-specific per-account detail block.
+type OpenKodoDetails struct {
+	Requests5h      int64                 `json:"requests_5h"`
+	Requests7d      int64                 `json:"requests_7d"`
+	RequestsLimit5h int64                 `json:"requests_limit_5h"`
+	ModelWindow     *OpenKodoModelWindow  `json:"model_window,omitempty"`
+	ModelWindows    []OpenKodoModelWindow `json:"model_windows,omitempty"`
+}
+
+// OpenKodoFormattedUsage is the parsed OpenKodo usage payload: plan, unified
+// windows (rolling_5h / weekly / monthly) and OpenKodo-specific details.
+type OpenKodoFormattedUsage struct {
+	OK        bool            `json:"ok"`
+	Provider  string          `json:"provider"`
+	Plan      PlanInfo        `json:"plan"`
+	Windows   *Windows        `json:"windows"`
+	OpenKodo  OpenKodoDetails `json:"openkodo"`
+	UpdatedAt string          `json:"updated_at"`
+}
+
 // OpenCodeFormattedUsageResponse is the formatted OpenCode Go usage payload.
 type OpenCodeFormattedUsageResponse struct {
 	OK        bool                     `json:"ok"`
@@ -321,11 +367,13 @@ type OpenCodeKeyResult struct {
 const (
 	ProviderCommandCode = "commandcode"
 	ProviderOpenCode    = "opencode"
+	ProviderOpenKodo    = "openkodo"
 	ProviderDeepSeek    = "deepseek"
 
 	// Upstream provider labels carried on ProviderAccounts.Provider.
 	ProviderLabelCommandCode = "commandcode"
 	ProviderLabelOpenCode    = "opencode_go"
+	ProviderLabelOpenKodo    = "openkodo"
 	ProviderLabelDeepSeek    = "deepseek_official"
 )
 
@@ -525,19 +573,20 @@ type SpendWindows struct {
 // Account is one credential's independent card. No field aggregates across
 // accounts; adding one is a contract violation (guarded by tests).
 type Account struct {
-	KeyID       string       `json:"key_id"`
-	Label       string       `json:"label"`
-	OK          bool         `json:"ok"`
-	State       string       `json:"state"`
-	StatusCode  int          `json:"status_code,omitempty"`
-	Error       string       `json:"error,omitempty"`
-	AsOf        string       `json:"as_of"`
-	LastSuccess string       `json:"last_success,omitempty"`
-	Plan        *PlanInfo    `json:"plan,omitempty"`
-	Credits     *CreditsData `json:"credits,omitempty"`
-	Windows     *Windows     `json:"windows,omitempty"`
-	Balance     *BalanceData `json:"balance,omitempty"`
-	Spend       *SpendData   `json:"spend,omitempty"`
+	KeyID       string           `json:"key_id"`
+	Label       string           `json:"label"`
+	OK          bool             `json:"ok"`
+	State       string           `json:"state"`
+	StatusCode  int              `json:"status_code,omitempty"`
+	Error       string           `json:"error,omitempty"`
+	AsOf        string           `json:"as_of"`
+	LastSuccess string           `json:"last_success,omitempty"`
+	Plan        *PlanInfo        `json:"plan,omitempty"`
+	Credits     *CreditsData     `json:"credits,omitempty"`
+	Windows     *Windows         `json:"windows,omitempty"`
+	Balance     *BalanceData     `json:"balance,omitempty"`
+	Spend       *SpendData       `json:"spend,omitempty"`
+	OpenKodo    *OpenKodoDetails `json:"openkodo,omitempty"`
 }
 
 // ProviderAccounts is one provider's account list. OK/failures are per account;
@@ -550,8 +599,8 @@ type ProviderAccounts struct {
 	Error     string    `json:"error,omitempty"`
 }
 
-// AllProvidersResponse is returned by /plugins/commandcode/all (v0.6.0).
-// Providers is keyed by ProviderCommandCode/ProviderOpenCode/ProviderDeepSeek.
+// AllProvidersResponse is returned by /plugins/commandcode/all (v0.7.0).
+// Providers is keyed by ProviderCommandCode/ProviderOpenCode/ProviderOpenKodo/ProviderDeepSeek.
 type AllProvidersResponse struct {
 	OK        bool                         `json:"ok"`
 	Providers map[string]*ProviderAccounts `json:"providers"`

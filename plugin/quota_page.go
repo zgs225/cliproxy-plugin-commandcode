@@ -2,7 +2,8 @@ package plugin
 
 // QuotaPageHTML contains the full standalone HTML/CSS/JS single-file QuotaCard UI.
 //
-// v0.6.1 "Quota Ledger" redesign, ported from docs/ui-redesign/mockup-a.html:
+// v0.7.0 adds the OpenKodo resource page (tab, per-credential cards, 5h
+// request guardrails). v0.6.1 "Quota Ledger" redesign, ported from docs/ui-redesign/mockup-a.html:
 // a flat dashboard (token palette, card grid, tab strip, settings drawer), one
 // self-contained card per credential, no cross-account aggregation, no
 // provider-level status. The page fetches POST /v0/management/plugins/commandcode/all,
@@ -13,7 +14,7 @@ const QuotaPageHTML = `<!doctype html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>用量配额 · QuotaCard v0.6.2</title>
+<title>用量配额 · QuotaCard v0.7.0</title>
 <style>
 :root{
   --sp-1:4px; --sp-2:8px; --sp-3:12px; --sp-4:16px; --sp-5:24px; --sp-6:32px;
@@ -148,6 +149,10 @@ main{margin-top:var(--sp-4)}
 
 .card-foot{display:flex;justify-content:space-between;gap:var(--sp-2);border-top:1px solid var(--line);padding-top:var(--sp-2);margin-top:auto;font-size:var(--fs-sm);color:var(--fg-muted);white-space:nowrap}
 
+/* ---------- openkodo guardrails ---------- */
+.ok-guard{margin-top:var(--sp-1);padding-top:var(--sp-2);border-top:1px solid var(--line)}
+.ok-guard-detail{font-family:var(--mono);font-size:var(--fs-xs);color:var(--fg-muted);overflow-wrap:anywhere;min-width:0}
+
 /* ---------- deepseek ---------- */
 .ds{display:flex;flex-direction:column;gap:6px;flex:1;margin-top:var(--sp-1);min-width:0}
 .ds-hero{display:flex;align-items:baseline;justify-content:space-between;gap:var(--sp-2);flex-wrap:wrap}
@@ -251,7 +256,7 @@ details .set-group{display:flex;flex-direction:column;gap:var(--sp-2)}
         <path d="M12 8.4 15.6 12 12 15.6 8.4 12Z" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round" opacity=".5"></path>
       </svg>
       <span class="brand-title">用量配额</span>
-      <span class="chip-version">v0.6.2</span>
+      <span class="chip-version">v0.7.0</span>
     </div>
     <span class="updated" id="lastUpdated" aria-live="polite"></span>
     <div class="head-tools">
@@ -287,6 +292,7 @@ details .set-group{display:flex;flex-direction:column;gap:var(--sp-2)}
     <button type="button" class="tab" role="tab" id="tab-all" aria-selected="true" aria-controls="panel-all" tabindex="0" data-tab="all">总览</button>
     <button type="button" class="tab" role="tab" id="tab-commandcode" aria-selected="false" aria-controls="panel-commandcode" tabindex="-1" data-tab="commandcode">Command Code</button>
     <button type="button" class="tab" role="tab" id="tab-opencode" aria-selected="false" aria-controls="panel-opencode" tabindex="-1" data-tab="opencode">OpenCode Go</button>
+    <button type="button" class="tab" role="tab" id="tab-openkodo" aria-selected="false" aria-controls="panel-openkodo" tabindex="-1" data-tab="openkodo">OpenKodo</button>
     <button type="button" class="tab" role="tab" id="tab-deepseek" aria-selected="false" aria-controls="panel-deepseek" tabindex="-1" data-tab="deepseek">DeepSeek 官方</button>
   </div>
 
@@ -309,6 +315,10 @@ details .set-group{display:flex;flex-direction:column;gap:var(--sp-2)}
         <h2 class="prov-title">OpenCode Go</h2>
         <div class="grid" id="ocAccounts"></div>
       </div>
+      <div class="provider" data-provider="openkodo">
+        <h2 class="prov-title">OpenKodo</h2>
+        <div class="grid" id="okAccounts"></div>
+      </div>
       <div class="provider" data-provider="deepseek">
         <h2 class="prov-title">DeepSeek 官方</h2>
         <div class="grid" id="dsAccounts"></div>
@@ -324,6 +334,11 @@ details .set-group{display:flex;flex-direction:column;gap:var(--sp-2)}
         <div class="grid" id="tabOCAccounts"></div>
       </div>
     </section>
+    <section class="panel" id="panel-openkodo" role="tabpanel" aria-labelledby="tab-openkodo" hidden>
+      <div class="provider" data-provider="openkodo">
+        <div class="grid" id="tabOKAccounts"></div>
+      </div>
+    </section>
     <section class="panel" id="panel-deepseek" role="tabpanel" aria-labelledby="tab-deepseek" hidden>
       <div class="provider" data-provider="deepseek">
         <div class="grid" id="tabDSAccounts"></div>
@@ -332,7 +347,7 @@ details .set-group{display:flex;flex-direction:column;gap:var(--sp-2)}
   </main>
 
   <footer class="page-foot">
-    <span id="sourceLine">数据源：Command Code · OpenCode Go · DeepSeek 官方 · DeepSeek 余额每 5 分钟采样</span>
+    <span id="sourceLine">数据源：Command Code · OpenCode Go · OpenKodo · DeepSeek 官方 · DeepSeek 余额每 5 分钟采样</span>
     <span>管理密钥仅存于本机浏览器</span>
   </footer>
 </div>
@@ -361,6 +376,8 @@ details .set-group{display:flex;flex-direction:column;gap:var(--sp-2)}
       <textarea id="ccKeys" rows="2" spellcheck="false"></textarea>
       <label for="ocKeys">OpenCode Go API keys（每行一个）</label>
       <textarea id="ocKeys" rows="2" spellcheck="false"></textarea>
+      <label for="okKeys">OpenKodo API keys（每行一个）</label>
+      <textarea id="okKeys" rows="2" spellcheck="false" placeholder="ok_live_..."></textarea>
       <label for="dsKeys">DeepSeek API keys（每行一个）</label>
       <textarea id="dsKeys" rows="2" spellcheck="false"></textarea>
     </section>
@@ -386,10 +403,11 @@ details .set-group{display:flex;flex-direction:column;gap:var(--sp-2)}
   const CACHE_KEY = "quota_last_all";
   const MGMT_KEYS = ["management_key", "managementKey", "cpa_management_key", "token"];
   const STALE_MS = 5 * 60 * 1000;
-  const TABS = ["all", "commandcode", "opencode", "deepseek"];
+  const TABS = ["all", "commandcode", "opencode", "openkodo", "deepseek"];
   const PROVIDERS = [
     { id: "commandcode", name: "Command Code", gridId: "ccAccounts", tabGridId: "tabCCAccounts", keys: "commandcode_api_keys" },
     { id: "opencode", name: "OpenCode Go", gridId: "ocAccounts", tabGridId: "tabOCAccounts", keys: "opencode_api_keys" },
+    { id: "openkodo", name: "OpenKodo", gridId: "okAccounts", tabGridId: "tabOKAccounts", keys: "openkodo_api_keys" },
     { id: "deepseek", name: "DeepSeek 官方", gridId: "dsAccounts", tabGridId: "tabDSAccounts", keys: "deepseek_api_keys" }
   ];
   const WINDOW_DEFS = [
@@ -617,6 +635,63 @@ details .set-group{display:flex;flex-direction:column;gap:var(--sp-2)}
       if (win) wrap.appendChild(meterRow(def, win, asOf));
     }
     return wrap;
+  }
+
+  function fmtInt(v) {
+    if (v === null || v === undefined || v === "") return "—";
+    const n = Number(v);
+    if (!isFinite(n)) return String(v);
+    return Math.round(n).toLocaleString("en-US");
+  }
+
+  function countOrNull(v) {
+    if (v === null || v === undefined || v === "") return null;
+    const n = Number(v);
+    return isFinite(n) ? n : null;
+  }
+
+  /* OpenKodo per-account request guardrails (v0.7.0): one row for the
+     account-level 5h request budget and one for the single model_window the
+     backend reports (never sums model_windows across models). Missing
+     denominators render nothing, and a missing numerator shows — not 0. */
+  function openkodoGuardrails(account) {
+    const ok = account && account.openkodo ? account.openkodo : null;
+    if (!ok) return null;
+    const rolling = account.windows && account.windows.rolling_5h ? account.windows.rolling_5h : null;
+    const asOf = parseTime(account.as_of);
+    const wrap = h("div", "meters ok-guard");
+
+    const reqLimit = countOrNull(ok.requests_limit_5h);
+    if (reqLimit !== null && reqLimit > 0) {
+      const reqUsed = countOrNull(ok.requests_5h);
+      const reqPct = reqUsed === null ? null : (reqUsed / reqLimit) * 100;
+      const reqWin = {
+        percent: reqPct,
+        exceeded: reqPct !== null && reqPct >= 100,
+        reset_at: rolling ? rolling.reset_at : null,
+        reset_in_seconds: rolling ? rolling.reset_in_seconds : null
+      };
+      wrap.appendChild(meterRow({ key: "rolling_5h", label: "请求", dur: 5 * 3600 }, reqWin, asOf));
+      wrap.appendChild(h("div", "ok-guard-detail", "5 小时请求 " + fmtInt(reqUsed) + " / " + fmtInt(reqLimit)));
+    }
+
+    const mw = ok.model_window && typeof ok.model_window === "object" ? ok.model_window : null;
+    const mwModel = mw && mw.model !== null && mw.model !== undefined ? String(mw.model).trim() : "";
+    const mwLimit = mw ? countOrNull(mw.limit) : null;
+    if (mw && mwModel && mwLimit !== null && mwLimit > 0) {
+      const mwUsed = countOrNull(mw.used);
+      const mwPct = mwUsed === null ? null : (mwUsed / mwLimit) * 100;
+      const mwWin = {
+        percent: mwPct,
+        exceeded: mwPct !== null && mwPct >= 100,
+        reset_at: rolling ? rolling.reset_at : null,
+        reset_in_seconds: rolling ? rolling.reset_in_seconds : null
+      };
+      wrap.appendChild(meterRow({ key: "rolling_5h", label: "模型", dur: 5 * 3600 }, mwWin, asOf));
+      wrap.appendChild(h("div", "ok-guard-detail", mwModel + " · " + fmtInt(mwUsed) + " / " + fmtInt(mwLimit)));
+    }
+
+    return wrap.firstChild ? wrap : null;
   }
 
   /* One source for the runway copy and its title; coverage is never repeated
@@ -852,7 +927,7 @@ details .set-group{display:flex;flex-direction:column;gap:var(--sp-2)}
     label.title = labelText;
     head.appendChild(label);
     const plan = acc.plan;
-    if (provider.id === "commandcode" && plan && (plan.name || plan.code)) {
+    if ((provider.id === "commandcode" || provider.id === "openkodo") && plan && (plan.name || plan.code)) {
       head.appendChild(h("span", "chip-plan", plan.name || plan.code));
     }
     const stateChip = chip(meta.text, meta.tone);
@@ -875,6 +950,10 @@ details .set-group{display:flex;flex-direction:column;gap:var(--sp-2)}
       } else {
         const meters = windowMeters(acc);
         if (meters.firstChild) card.appendChild(meters);
+        if (provider.id === "openkodo") {
+          const guards = openkodoGuardrails(acc);
+          if (guards) card.appendChild(guards);
+        }
         if (provider.id === "commandcode") {
           const foot = creditsFooter(acc);
           if (foot) card.appendChild(foot);
@@ -889,7 +968,7 @@ details .set-group{display:flex;flex-direction:column;gap:var(--sp-2)}
 
   /* ---------- rendering ---------- */
   function clearGrids() {
-    const ids = ["ccAccounts", "ocAccounts", "dsAccounts", "tabCCAccounts", "tabOCAccounts", "tabDSAccounts"];
+    const ids = ["ccAccounts", "ocAccounts", "okAccounts", "dsAccounts", "tabCCAccounts", "tabOCAccounts", "tabOKAccounts", "tabDSAccounts"];
     for (let i = 0; i < ids.length; i++) {
       const grid = document.getElementById(ids[i]);
       if (!grid) continue;
@@ -1122,9 +1201,11 @@ details .set-group{display:flex;flex-direction:column;gap:var(--sp-2)}
     if (token) body.session_token = token;
     const cc = splitKeys(fieldValue("ccKeys"));
     const oc = splitKeys(fieldValue("ocKeys"));
+    const okKeys = splitKeys(fieldValue("okKeys"));
     const ds = splitKeys(fieldValue("dsKeys"));
     if (cc.length > 0) body.commandcode_api_keys = cc;
     if (oc.length > 0) body.opencode_api_keys = oc;
+    if (okKeys.length > 0) body.openkodo_api_keys = okKeys;
     if (ds.length > 0) body.deepseek_api_keys = ds;
     return body;
   }

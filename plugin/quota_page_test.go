@@ -9,8 +9,14 @@ import (
 // and PluginVersion from drifting apart (the page is a Go raw string, so
 // nothing else would catch it).
 func TestQuotaPageVersionMatchesPluginVersion(t *testing.T) {
-	if got := "v" + PluginVersion; !strings.Contains(QuotaPageHTML, got) {
-		t.Errorf("QuotaPageHTML is missing version tag %q", got)
+	tag := "v" + PluginVersion
+	for _, want := range []string{
+		`<title>用量配额 · QuotaCard ` + tag + `</title>`,
+		`<span class="chip-version">` + tag + `</span>`,
+	} {
+		if !strings.Contains(QuotaPageHTML, want) {
+			t.Errorf("QuotaPageHTML is missing version element %q", want)
+		}
 	}
 }
 
@@ -19,7 +25,7 @@ func TestQuotaPageVersionMatchesPluginVersion(t *testing.T) {
 // undeclared-identifier / DOM-id guards cannot see, and the v0.6.0 aggregate
 // UI that must never come back.
 func TestQuotaPageStructure(t *testing.T) {
-	for _, id := range []string{"ccAccounts", "ocAccounts", "dsAccounts", "emptyState", "emptySub", "emptyRetry"} {
+	for _, id := range []string{"ccAccounts", "ocAccounts", "okAccounts", "dsAccounts", "tabCCAccounts", "tabOCAccounts", "tabOKAccounts", "tabDSAccounts", "tab-openkodo", "panel-openkodo", "emptyState", "emptySub", "emptyRetry"} {
 		if got := strings.Count(QuotaPageHTML, `id="`+id+`"`); got != 1 {
 			t.Errorf(`strings.Count(id="%s") = %d, want 1`, id, got)
 		}
@@ -41,6 +47,19 @@ func TestQuotaPageStructure(t *testing.T) {
 		"请检查管理密钥后重试",
 		"网络或响应解析失败",
 		"获取失败",
+		// OpenKodo resource page (v0.7.0): tab, panels, grids, drawer override
+		// field, and the per-account request guardrail renderer.
+		"OpenKodo",
+		`data-tab="openkodo"`,
+		`data-provider="openkodo"`,
+		"okAccounts",
+		"tabOKAccounts",
+		"okKeys",
+		"openkodo_api_keys",
+		"openkodoGuardrails",
+		"ok-guard-detail",
+		"model_window",
+		"requests_limit_5h",
 	}
 	for _, needle := range mustContain {
 		if !strings.Contains(QuotaPageHTML, needle) {
@@ -51,6 +70,7 @@ func TestQuotaPageStructure(t *testing.T) {
 	mustNotContain := []string{
 		"all-provider-card",
 		"allBadge",
+		"allBadgeOpenkodo",
 		"valTotalCredits",
 		"onclick=", // inline handlers are forbidden (CSP-friendly listeners only)
 		"<script src",

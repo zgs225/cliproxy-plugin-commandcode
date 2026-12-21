@@ -4,9 +4,9 @@
 [![CLIProxyAPI Plugin ABI](https://img.shields.io/badge/C%20ABI-v1-emerald.svg)](https://help.router-for.me/plugin/development.html)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-[CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI) 动态 C ABI 插件，提供 **Command Code**、**OpenCode Go** 与 **DeepSeek 官方** 三个上游的配额 / 余额查询，以及嵌入式配额监控仪表盘（QuotaCard，Tab: `All` / `Command Code` / `OpenCode Go` / `DeepSeek 官方`）。
+[CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI) 动态 C ABI 插件，提供 **Command Code**、**OpenCode Go**、**OpenKodo** 与 **DeepSeek 官方** 四个上游的配额 / 余额查询，以及嵌入式配额监控仪表盘（QuotaCard，Tab: `All` / `Command Code` / `OpenCode Go` / `OpenKodo` / `DeepSeek 官方`）。
 
-v0.6.0 起**每个配置凭据渲染一张独立卡片**（per-credential accounts），并且**任何层级都不做跨凭据聚合**：没有总额、平均值、worst-of 徽标，也没有把同一 provider 的多个账号包在一个框里的分组卡片。
+v0.6.0 起**每个配置凭据渲染一张独立卡片**（per-credential accounts），并且**任何层级都不做跨凭据聚合**：没有总额、平均值、worst-of 徽标，也没有把同一 provider 的多个账号包在一个框里的分组卡片。v0.7.0 新增 OpenKodo 上游支持。
 
 ---
 
@@ -22,8 +22,9 @@ v0.6.0 起**每个配置凭据渲染一张独立卡片**（per-credential accoun
 - [管理端点与资源页](#管理端点与资源页)
   - [1. 浏览器资源页 (`QuotaCard`)](#1-浏览器资源页-quotacard)
   - [2. 统一 Account 数据结构](#2-统一-account-数据结构)
-  - [3. 查询端点（`usage` / `opencode/usage` / `deepseek/usage`）](#3-查询端点usage-opencodeusage-deepseekusage)
+  - [3. 查询端点（`usage` / `opencode/usage` / `openkodo/usage` / `deepseek/usage`）](#3-查询端点usage-opencodeusage-openkodousage-deepseekusage)
   - [4. 聚合端点 (`all`)](#4-聚合端点-all)
+- [OpenKodo 支持（v0.7.0）](#openkodo-支持v070)
 - [DeepSeek 官方：余额与派生消费](#deepseek-官方余额与派生消费)
 - [三态渲染与错误语义](#三态渲染与错误语义)
 - [破坏性变更：v0.5.0 → v0.6.0](#破坏性变更v050--v060)
@@ -41,7 +42,7 @@ v0.6.0 起**每个配置凭据渲染一张独立卡片**（per-credential accoun
    - 注册插件自有的用量管理端点与浏览器嵌入式仪表盘资源页面。
    - 无 OAuth 提供商注册，不污染 CLIProxyAPI 后台的 OAuth 授权列表。
 3. **每个凭据一张卡（v0.6.0）**：
-   - `commandcode_api_keys` / `opencode_api_keys` / `deepseek_api_keys` 每个条目对应响应 `accounts[]` 里的一项、页面上一张独立卡片。
+   - `commandcode_api_keys` / `opencode_api_keys` / `openkodo_api_keys` / `deepseek_api_keys` 每个条目对应响应 `accounts[]` 里的一项、页面上一张独立卡片。
    - 单 key 失败只影响它自己那张卡；不得在任何字段或 UI 里把多个账号的额度/余额相加。
 4. **Command Code（Provider API key，v0.5.0+）**：
    - 配置凭据时走 `GET https://api.commandcode.ai/alpha/billing/credits` 与 `/alpha/usage/summary`（Bearer 认证）。
@@ -51,16 +52,20 @@ v0.6.0 起**每个配置凭据渲染一张独立卡片**（per-credential accoun
 5. **OpenCode Go（v0.3.0+）**：
    - `GET https://opencode.ai/zen/go/v1/usage`，`Authorization: Bearer`。
    - 解析 rolling（5h）/ weekly / monthly 三个窗口的 `status` / `percent` / `resetsAt`，容忍未知 status。
-6. **DeepSeek 官方（v0.6.0 新增）**：
+6. **OpenKodo（v0.7.0 新增）**：
+   - `GET https://api.openkodo.ai/api/plugin/usage`，`Authorization: Bearer` + `Accept: application/json`。
+   - 解析 `plan` / `plan_code`、三个用量窗口（5 小时 / 7 天 / 计划周期）、请求数护栏与模型窗口护栏；每个 key 一张独立卡。
+   - 只解析明确的契约字段，**不解析/不暴露** `email`、`credits_*`、`usage` 等无关上游字段（见 [OpenKodo 章节](#openkodo-支持v070)）。
+7. **DeepSeek 官方（v0.6.0 新增）**：
    - 只使用 `GET https://api.deepseek.com/user/balance`，展示 `is_available` 与逐币种余额。
    - 余额是**账号级**的；消费由本地采样的余额差分派生（不是账单，见 [DeepSeek 章节](#deepseek-官方余额与派生消费)）。
-7. **嵌入式纯单文件 QuotaCard 资源页（v0.6.1 UI 重写）**：
+8. **嵌入式纯单文件 QuotaCard 资源页（v0.7.0 UI）**：
    - 挂载于 `/v0/resource/plugins/commandcode/quota`，零外部 CDN、纯内置 HTML + CSS + JS，深色/浅色/自动（跟随宿主主题）三态。
-   - 四个 Tab：`All`（无 hash）/ `Command Code`（`#commandcode`）/ `OpenCode Go`（`#opencode`）/ `DeepSeek 官方`（`#deepseek`）。
-   - 每张卡 = 状态点 + `label` +（仅 Command Code）Plan chip + 状态 chip，下面是窗口行：标签 / 进度条 / 百分比 / 距离重置；Command Code 额外一行 `已用 / 总额 / 可用`。
+   - 五个 Tab：`All`（无 hash）/ `Command Code`（`#commandcode`）/ `OpenCode Go`（`#opencode`）/ `OpenKodo`（`#openkodo`）/ `DeepSeek 官方`（`#deepseek`）。
+   - 每张卡 = 状态点 + `label` +（Command Code / OpenKodo）Plan chip + 状态 chip，下面是窗口行：标签 / 进度条 / 百分比 / 距离重置；Command Code 额外一行 `已用 / 总额 / 可用`；OpenKodo 额外显示请求护栏与模型窗口护栏（仅当数据存在）。
    - 5 小时与每周窗口的轨道上有一根**时间进度**刻度（已过时长占比），用来判断“额度消耗快于/慢于时间”；百分比恒定 1 位小数，倒计时 `2小时49分后` 在移动端也可见。
    - 自动刷新（默认 5 分钟，可关/30s/1m/5m/15m，页面隐藏时暂停）、上次成功载荷缓存（带 `缓存数据` 标记）、骨架屏、冷启动失败的空状态、401/网络错误可关闭 banner。
-   - Settings 对话框（`role=dialog`）可临时覆盖 Management Key、Command Code Session Token 以及三家 key（每行一个，仅当次请求生效，不持久化）。
+   - Settings 对话框（`role=dialog`）可临时覆盖 Management Key、Command Code Session Token 以及四家 key（每行一个，仅当次请求生效，不持久化）。
 
 ---
 
@@ -80,7 +85,7 @@ v0.6.0 起**每个配置凭据渲染一张独立卡片**（per-credential accoun
 │  │       cliproxy-plugin-commandcode.dylib/.so      │  │
 │  │                                                  │  │
 │  │  • management.register / management.handle       │  │
-│  │  • Account 查询（CC / OpenCode / DeepSeek）      │  │
+│  │  • Account 查询（CC / OpenCode / OpenKodo / DS） │  │
 │  │  • DeepSeek 余额采样器 + 本地历史（派生消费）    │  │
 │  │  • Embedded Single-file HTML/CSS/JS QuotaCard    │  │
 │  └───────────────────────────┬──────────────────────┘  │
@@ -95,6 +100,7 @@ v0.6.0 起**每个配置凭据渲染一张独立卡片**（per-credential accoun
                                ▼
   https://api.commandcode.ai/alpha/...        (Command Code)
   https://opencode.ai/zen/go/v1/usage         (OpenCode Go)
+  https://api.openkodo.ai/api/plugin/usage    (OpenKodo)
   https://api.deepseek.com/user/balance       (DeepSeek 官方)
 ```
 
@@ -145,16 +151,20 @@ plugins:
       opencode_api_keys:
         - { api_key: "sk-YOUR_OPENCODE_GO_API_KEY_1", label: "key-A" }
         - { api_key: "sk-YOUR_OPENCODE_GO_API_KEY_2", label: "key-B" }
+      openkodo_api_keys:
+        - { api_key: "ok-YOUR_OPENKODO_API_KEY", label: "OpenKodo 主号" }
       deepseek_api_keys:
         - { api_key: "sk-YOUR_DEEPSEEK_API_KEY", label: "官方主号" }
 
       # 兼容旧字段（优先级：list > scalar > session_token）
       commandcode_api_key: "user_LEGACY_SINGLE_KEY"
       opencode_api_key: "sk-LEGACY_SINGLE_KEY"
+      openkodo_api_key: "ok-LEGACY_SINGLE_KEY"
       session_token: "LEGACY_COMMANDCODE_COOKIE"   # 仅 Command Code cookie 回退
 
       api_base: "https://api.commandcode.ai"
       opencode_api_base: "https://opencode.ai/zen/go/v1"
+      openkodo_api_base: "https://api.openkodo.ai"
       deepseek_api_base: "https://api.deepseek.com"
 
       # DeepSeek 采样 / 历史（见下文）
@@ -187,6 +197,9 @@ deepseek_api_keys: [{api_key: "sk-x", label: "主号"}]      # 对象数组（ke
 | `opencode_api_keys` | list | - | OpenCode Go key 列表；每个条目一张卡。**优先于** scalar |
 | `opencode_api_key` | string | - | 单 key 兼容字段 |
 | `opencode_api_base` | string | `https://opencode.ai/zen/go/v1` | OpenCode Go 上游地址 |
+| `openkodo_api_keys` | list | - | OpenKodo key 列表；每个条目一张卡。**优先于** scalar |
+| `openkodo_api_key` | string | - | 单 key 兼容字段 |
+| `openkodo_api_base` | string | `https://api.openkodo.ai` | OpenKodo 上游地址 |
 | `deepseek_api_keys` | list | - | DeepSeek 官方 key 列表；每个条目一张卡。**优先于** scalar |
 | `deepseek_api_key` | string | - | 单 key 兼容字段 |
 | `deepseek_api_base` | string | `https://api.deepseek.com` | DeepSeek 上游地址 |
@@ -212,16 +225,18 @@ deepseek_api_keys: [{api_key: "sk-x", label: "主号"}]      # 对象数组（ke
   - 页面不存在跨账号求和元素，也不存在 provider 级状态徽标（无 `#allBadge*`）；状态 chip 由每张卡自己的 `state` 决定。
   - 窗口行：`5 小时 / 每周 / 每月` + 6px 轨道 + 百分比（1 位小数）+ `2小时49分后`；缺失窗口整行不渲染（不再画 0% 空条）。
   - 轨道上唯一标记是**时间进度**（仅 5 小时/每周可推导时长时绘制），`title` 给出 `额度 x% · 时间已过 y%（消耗快于/慢于时间）`。
+  - OpenKodo 卡：在三个窗口下方额外渲染 5 小时请求护栏与当前 `model_window` 护栏（仅当分母 > 0 时渲染，缺少分子显示 `—`，绝不跨模型/跨账号求和）；`model_windows` 只在响应中保留，不聚合显示。
   - DeepSeek 卡是余额形态：余额 hero + 预计用尽 + 今日/7天/30天 + `日均 / 采样点 / 覆盖自`；**不画假的百分比进度条**。
   - v0.6.2 诚实窗口：某个窗口的采样没覆盖到窗口起点时，金额前加 `≈`（`≈¥0.28`），下方小字
     `.spend-hint` 写明实际覆盖（`覆盖 11.98 小时`），`title` 给出 `采样覆盖不足：自 2026-12-10 20:25 起，
     仅 11.98 小时，不是完整 30 天（余额差分估算）`；覆盖完整后 `≈` 与提示自动消失。
   - 失败卡只显示状态与 `last_success`：`offline / error` 不渲染进度条，也不显示任何金额（绝不显示 0）。
+  - Settings 临时覆盖凭据包含 `openkodo_api_keys`（OpenKodo 每行一个 key，仅当次请求生效）。
   - 资源页只依赖本插件响应，不读取 CPA 的 usage 统计。
 
 ### 2. 统一 Account 数据结构
 
-三个 provider 的每个凭据都返回同一种 `Account`（金额一律是**字符串**，百分比/计数是数字；未成功的卡省略数据字段）：
+四个 provider 的每个凭据都返回同一种 `Account`（金额一律是**字符串**，百分比/计数是数字；未成功的卡省略数据字段）：
 
 ```jsonc
 {
@@ -234,11 +249,11 @@ deepseek_api_keys: [{api_key: "sk-x", label: "主号"}]      # 对象数组（ke
   "as_of": "2026-01-01T12:03:00Z",  // 本次查询时间
   "last_success": "…",              // 仅 DeepSeek：上次成功采样时间（离线时仍显示）
 
-  // Command Code
+  // Command Code / OpenKodo
   "plan": {"name": "Pro", "code": "pro"},
-  "credits": {"monthly": "100.00", "opensource": "0.00", "available": "100.00"},
+  "credits": {"monthly": "100.00", "opensource": "0.00", "available": "100.00"},   // 仅 Command Code
 
-  // Command Code / OpenCode Go 共用窗口（键固定为 rolling_5h | weekly | monthly）
+  // Command Code / OpenCode Go / OpenKodo 共用窗口（键固定为 rolling_5h | weekly | monthly）
   "windows": {
     "rolling_5h": {"used": "12.50", "cap": "100.00", "remaining": "87.50",
                    "percent": 12.5, "exceeded": false,
@@ -248,6 +263,16 @@ deepseek_api_keys: [{api_key: "sk-x", label: "主号"}]      # 对象数组（ke
                 "reset_at": "2026-01-05T00:00:00Z", "reset_in_seconds": 259200},
     "monthly": {"percent": 23, "status": "ok", "exceeded": false,
                 "reset_at": "2026-01-14T09:13:49Z", "reset_in_seconds": 1728000}
+  },
+
+  // OpenKodo 专属（账户级；不包含 email / credits / usage）
+  "openkodo": {
+    "requests_5h": 10, "requests_7d": 50, "requests_limit_5h": 1000,
+    "model_window": {"model": "kodo-pro", "used": 5, "limit": 100},
+    "model_windows": [
+      {"model": "kodo-pro", "used": 5, "limit": 100},
+      {"model": "kodo-mini", "used": 2, "limit": 200}
+    ]
   },
 
   // DeepSeek 官方
@@ -291,26 +316,28 @@ Account 字段说明：
 | `error` | string | 失败原因；401 只提示检查对应配置字段，不回显上游 body |
 | `as_of` | string | 本次数据时间（RFC3339） |
 | `last_success` | string | 仅 DeepSeek：最近一次成功采样时间，离线卡用它表示“最后已知” |
-| `plan` | object | 仅 Command Code：`name` / `code` |
+| `plan` | object | Command Code / OpenKodo：`name` / `code` |
 | `credits` | object | 仅 Command Code：`monthly` / `opensource` / `available`，金额字符串 |
-| `windows` | object | Command Code / OpenCode Go：`rolling_5h` / `weekly` / `monthly`；OC 只有 `percent`/`status`/`reset_*` |
+| `windows` | object | Command Code / OpenCode Go / OpenKodo：`rolling_5h` / `weekly` / `monthly`；OC / OpenKodo 只有 `percent`/`reset_*`（OC 可带 `status`） |
+| `openkodo` | object | 仅 OpenKodo：`requests_5h` / `requests_7d` / `requests_limit_5h` + 可选 `model_window` / `model_windows`（每项 `model`/`used`/`limit`）；不包含 email/credits/usage |
 | `balance` | object | 仅 DeepSeek：`available` + `entries[]`（`currency`/`symbol`/`total`/`granted`/`topped_up`）+ `primary_currency` |
 | `spend` | object | 仅 DeepSeek：余额差分派生的消费与趋势，`basis` 固定 `balance-delta`；v0.6.2 新增 `windows.{today,last_7d,last_30d}`（各带 `amount`/`covered`/`since`/`span_hours`/`start_at`）供页面判断是否标注 `≈` |
 
-**设计规则**：`Account` 里不允许出现 `total` / `subtotal` / `overall` / `worst` / `sum` 这类跨凭据字段。多账号是**并列展示**，不是求和；同一 DeepSeek 账号下的多个 key 也各自一张卡（余额相同）。
+**设计规则**：`Account` 里不允许出现 `total` / `subtotal` / `overall` / `worst` / `sum` 这类跨凭据字段。多账号是**并列展示**，不是求和；同一 OpenKodo / DeepSeek 账号下的多个 key 也各自一张卡（账户级数据会重复展示，属预期）。
 
-### 3. 查询端点（`usage` / `opencode/usage` / `deepseek/usage`）
+### 3. 查询端点（`usage` / `opencode/usage` / `openkodo/usage` / `deepseek/usage`）
 
 | 方法 | 路径 | 说明 |
 | :--- | :--- | :--- |
 | GET / POST | `/v0/management/plugins/commandcode/usage` | Command Code 账号列表 |
 | GET / POST | `/v0/management/plugins/commandcode/opencode/usage` | OpenCode Go 账号列表 |
+| GET / POST | `/v0/management/plugins/commandcode/openkodo/usage` | OpenKodo 账号列表（窗口 + 请求/模型护栏） |
 | GET / POST | `/v0/management/plugins/commandcode/deepseek/usage` | DeepSeek 官方的余额 / 派生消费 |
 
 - GET 只读插件配置；凭据临时覆盖用 POST body（仅当次请求生效，不持久化）。
-- POST body 支持 `commandcode_api_keys` / `opencode_api_keys` / `deepseek_api_keys` 数组（覆盖对应列表）；Command Code 另支持 `session_token`（cookie 回退）：
+- POST body 支持 `commandcode_api_keys` / `opencode_api_keys` / `openkodo_api_keys` / `deepseek_api_keys` 数组（覆盖对应列表，数组优先于对应 scalar），也接受对应的 `*_api_key` scalar；Command Code 另支持 `session_token`（cookie 回退）：
   ```json
-  { "deepseek_api_keys": ["sk-GOOD", "sk-BAD"] }
+  { "deepseek_api_keys": ["sk-GOOD", "sk-BAD"], "openkodo_api_keys": ["ok-GOOD"] }
   ```
 - 响应为单个 provider 的账号列表：
   ```json
@@ -322,7 +349,7 @@ Account 字段说明：
     "error": "仅未配置任何凭据时出现"
   }
   ```
-  `provider` 取值：`commandcode` / `opencode_go` / `deepseek_official`（`accounts[]` 顺序 = 配置顺序）。
+  `provider` 取值：`commandcode` / `opencode_go` / `openkodo` / `deepseek_official`（`accounts[]` 顺序 = 配置顺序）。
 - **HTTP 状态**：≥1 个 account 成功 → `200`；凭据已配置但全部失败 → `502`；一个凭据都没配置 → `400`（响应体带本地缺凭据的 `error`，`accounts: []`）。
 - 单卡失败只影响该卡；页面不会因此把整组标红或替换成 0。
 
@@ -330,7 +357,7 @@ Account 字段说明：
 
 - **端点**：`GET|POST /v0/management/plugins/commandcode/all`
 - **POST body**：与上面的数组覆盖相同，可只带其中一家。
-- **响应（v0.6.0）**：
+- **响应（v0.7.0：四家 provider）**：
 
 ```jsonc
 {
@@ -338,6 +365,7 @@ Account 字段说明：
   "providers": {
     "commandcode": { "ok": true, "provider": "commandcode", "accounts": [/* ... */], "updated_at": "…" },
     "opencode":    { "ok": true, "provider": "opencode_go",  "accounts": [/* ... */], "updated_at": "…" },
+    "openkodo":    { "ok": true, "provider": "openkodo",     "accounts": [/* ... */], "updated_at": "…" },
     "deepseek":    { "ok": false, "provider": "deepseek_official", "accounts": [], "updated_at": "…",
                      "error": "no deepseek api keys configured. Configure deepseek_api_keys …" }
   },
@@ -346,9 +374,29 @@ Account 字段说明：
 }
 ```
 
-- `providers` 的键固定为 `commandcode` / `opencode` / `deepseek`；`errors` 只收录“整家失败”（未配置凭据或该家所有账号都查询失败）的 provider。
+- `providers` 的键固定为 `commandcode` / `opencode` / `openkodo` / `deepseek`；`errors` 只收录“整家失败”（未配置凭据或该家所有账号都查询失败）的 provider。
 - **部分失败语义**：HTTP `200` 只要至少一家成功；全部失败且全部是本地缺凭据 → `400`；否则（含上游全失败）→ `502`。
 - 每一家的 `accounts[]` 都独立渲染；`errors` 只显示在该 provider 区块，不影响其他 provider 的卡片。
+
+---
+
+## OpenKodo 支持（v0.7.0）
+
+### 上游与配置
+
+- 上游：`GET https://api.openkodo.ai/api/plugin/usage`（可通过 `openkodo_api_base` 覆盖，尾部 `/` 自动去除）。
+- 请求头：`Authorization: Bearer <openkodo_api_key>`、`Accept: application/json`、`User-Agent: cliproxy-plugin-commandcode/<version>`；优先走 `host.http.do`，未注入宿主时回退 `net/http`（15s 超时）。
+- 凭据解析：`openkodo_api_keys`（list，每个条目一张卡）> `openkodo_api_key`（scalar，降级为单元素列表）；POST body 中 `openkodo_api_keys` > `openkodo_api_key`，仅当次请求生效。
+- 每个 key 独立查询、失败隔离：401/403 返回 `error` 提示检查 `openkodo_api_key`（状态保留原 HTTP 状态），429/其它非 200 为 `state=error`（429 不会被标成 `exceeded` 或 `online`），传输/解析失败为 `offline` + `status_code=502`；任何错误串和响应都不回显原始 key 或上游 body。
+- 只解析明确字段并忽略未知字段；**不解析也不暴露** `email`、`credits_*`、`usage` 等上游字段（没有对应的 credits / usage UI）。
+
+### 窗口、详情与状态
+
+- 三个统一窗口：`rolling_5h`（`window_5h_used_pct` + `resets_5h_at`）、`weekly`（`window_7d_used_pct` + `resets_7d_at`）、`monthly`（`plan_used_pct` + `period_end`）。
+- 百分比夹到 `[0, 100]`（保留 2 位小数），`exceeded = raw >= 100`；重置时间输出 UTC RFC3339，`reset_in_seconds = max(0, reset_at - now)`，缺失时间则留空/0。
+- `openkodo` 详情包含 `requests_5h` / `requests_7d` / `requests_limit_5h` / `model_window` / `model_windows`；上游 `model_window: {}` 归一化为 `nil` 不序列化，空 `model_windows` 数组省略。
+- 状态：任一主窗口 `exceeded` 或 `percent >= 100`，或 `requests_limit_5h > 0 && requests_5h >= requests_limit_5h`，或任一 `model_window`/`model_windows` 的 `limit > 0 && used >= limit` → `exceeded`；否则任一主窗口 `percent >= 80` → `warning`（请求/模型护栏处于 80–99% 仍保持 `online`）；否则 `online`。
+- 同账户多 key 会查询到相同的账户级数据，但**每个 key 仍各自一张独立卡**（重复展示，不合并、不聚合）。
 
 ---
 
@@ -404,8 +452,8 @@ Account 字段说明：
 | `state` | 触发条件 | 页面表现 |
 | :--- | :--- | :--- |
 | `online` | 查询成功，无窗口超限 / 低于 80% | 正常数字 + “正常” chip |
-| `warning` | Command Code / OpenCode 任一窗口 ≥80% | 正常数字 + “接近上限” chip |
-| `exceeded` | 任一窗口 `exceeded` / `percent >= 100` | 数字 + “已达上限” chip（不写 0） |
+| `warning` | Command Code / OpenCode Go / OpenKodo 任一主窗口 ≥80% | 正常数字 + “接近上限” chip |
+| `exceeded` | 任一主窗口 `exceeded` / `percent >= 100`，或 OpenKodo 请求/模型护栏达到上限 | 数字 + “已达上限” chip（不写 0） |
 | `disabled` | DeepSeek `is_available=false` | 余额数字 + “已停用” chip，卡片 `opacity .55` |
 | `exhausted` | DeepSeek 主币种余额 `<=0` | 真实 0 余额 + “余额用尽” chip；`is_available=false` 时补 `账户已停用` |
 | `offline` | 传输错误 / 超时 / 响应解析失败 | 卡片置灰 + “离线 · 最后成功 <时间>”（不回填旧余额，也不显示 0） |
@@ -434,7 +482,7 @@ Account 字段说明：
 - 旧的 provider 级顶层结构（`commandcode` 的 `credits` / `window_limits`，`opencode` 的 `keys[]`）**全部移除**；`/usage`、`/opencode/usage` 与 `/all` 统一为 **`accounts[]`**（每凭据一项），Account 字段见上表。
 - `credits` / `windows` / `balance` / `spend` 里的金额从数字变为**字符串**（避免浮点累加抖动）；`percent`、`reset_in_seconds`、`points` 等比例/计数仍是数字。
 - 窗口键统一为 `rolling_5h` / `weekly` / `monthly`（旧 `five_hour`、`rolling` 不复存在）。
-- `/all` 顶层的 `commandcode` / `opencode` 字段被 `providers.{commandcode,opencode,deepseek}` 取代。
+- `/all` 顶层的 `commandcode` / `opencode` 字段被 `providers.{commandcode,opencode,openkodo,deepseek}` 取代（OpenKodo 自 v0.7.0 加入）。
 - **设计规则（长期）**：不允许任何跨凭据聚合。响应里不得出现 `total*` / `subtotal` / `overall` / `worst` / `sum` 之类的键；页面不得有 provider 级徽标或把多张卡包在一个框里的分组容器。唯一消费方是同仓 QuotaCard，已同版本更新。
 - 回滚提示：v0.5.0 读不懂新的 list 凭据字段，只把版本号改回去会导致用量查询无凭据；回滚必须同时恢复旧版 values（scalar `commandcode_api_key` / `opencode_api_key`）并把插件版本一起降级。
 
@@ -453,7 +501,7 @@ go vet ./...
 go test -race -v ./...
 ```
 
-页面静态检查会校验：四个 Tab 与 hash、所有 `getElementById` 的 id 在 HTML 中存在、无未声明标识符，并断言 v0.5.0 的聚合产物（如 `allBadgeCommandcode`、`all-provider-card`、`valTotalCredits`）已消失；Go 侧另有 `quota_page_test.go` 断言页面版本号与 `PluginVersion` 一致、必备 id 与空状态文案存在。
+页面静态检查会校验：五个 Tab（含 OpenKodo）与 hash、所有 `getElementById` 的 id 在 HTML 中存在、无未声明标识符，并断言 v0.5.0 的聚合产物（如 `allBadgeCommandcode`、`all-provider-card`、`valTotalCredits`）已消失；Go 侧另有 `quota_page_test.go` 断言页面版本号与 `PluginVersion` 一致、必备 id 与空状态文案存在。
 
 ---
 

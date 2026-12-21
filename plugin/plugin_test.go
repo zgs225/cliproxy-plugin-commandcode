@@ -46,9 +46,9 @@ api_base: "https://custom-api.commandcode.ai"
 		t.Errorf("Capabilities.ManagementAPI = false, want true")
 	}
 
-	// Verify config fields (v0.6.0: 6 → 11, adds per-credential lists + DeepSeek)
-	if len(reg.Metadata.ConfigFields) != 11 {
-		t.Fatalf("ConfigFields len = %d, want 11", len(reg.Metadata.ConfigFields))
+	// Verify config fields (v0.7.0: 11 → 14, adds OpenKodo)
+	if len(reg.Metadata.ConfigFields) != 14 {
+		t.Fatalf("ConfigFields len = %d, want 14", len(reg.Metadata.ConfigFields))
 	}
 	fieldNames := map[string]bool{}
 	for _, f := range reg.Metadata.ConfigFields {
@@ -57,6 +57,7 @@ api_base: "https://custom-api.commandcode.ai"
 	for _, name := range []string{
 		"session_token", "commandcode_api_key", "commandcode_api_keys", "api_base",
 		"opencode_api_key", "opencode_api_keys", "opencode_api_base",
+		"openkodo_api_key", "openkodo_api_keys", "openkodo_api_base",
 		"deepseek_api_key", "deepseek_api_keys", "deepseek_api_base", "state_dir",
 	} {
 		if !fieldNames[name] {
@@ -297,6 +298,114 @@ opencode_api_keys:
 		again := cfg.GetOpenCodeAPIKeys()
 		if again[0] != "sk-a" {
 			t.Errorf("GetOpenCodeAPIKeys not a copy: after mutation got %q", again[0])
+		}
+	})
+}
+
+func TestPluginConfig_OpenKodo(t *testing.T) {
+	newCfg := func(t *testing.T, yaml string) *PluginConfig {
+		t.Helper()
+		cfg := &PluginConfig{}
+		if err := cfg.UpdateFromYAML([]byte(yaml)); err != nil {
+			t.Fatalf("UpdateFromYAML error: %v", err)
+		}
+		return cfg
+	}
+
+	t.Run("scalar trims and base trims trailing slash", func(t *testing.T) {
+		cfg := newCfg(t, `
+openkodo_api_key: "  ok-scalar-key  "
+openkodo_api_base: " https://custom.ok.example/ "
+`)
+		if got := cfg.GetOpenKodoAPIKey(); got != "ok-scalar-key" {
+			t.Errorf("GetOpenKodoAPIKey = %q, want ok-scalar-key", got)
+		}
+		if got := cfg.GetOpenKodoAPIBase(); got != "https://custom.ok.example" {
+			t.Errorf("GetOpenKodoAPIBase = %q, want trailing slash trimmed", got)
+		}
+		creds := cfg.GetOpenKodoCreds()
+		if len(creds) != 1 || creds[0].APIKey != "ok-scalar-key" {
+			t.Errorf("GetOpenKodoCreds = %+v, want single scalar credential", creds)
+		}
+	})
+
+	t.Run("list takes precedence over scalar", func(t *testing.T) {
+		cfg := newCfg(t, `
+openkodo_api_key: "ok-scalar"
+openkodo_api_keys:
+  - " ok-key1 "
+  - "ok-key2"
+  - ""
+  - "ok-key1"
+`)
+		creds := cfg.GetOpenKodoCreds()
+		want := []Credential{{APIKey: "ok-key1"}, {APIKey: "ok-key2"}}
+		if len(creds) != len(want) {
+			t.Fatalf("GetOpenKodoCreds = %+v, want %+v", creds, want)
+		}
+		for i := range want {
+			if creds[i] != want[i] {
+				t.Errorf("creds[%d] = %+v, want %+v", i, creds[i], want[i])
+			}
+		}
+		if cfg.GetOpenKodoAPIKey() != "ok-scalar" {
+			t.Errorf("GetOpenKodoAPIKey = %q, want scalar kept", cfg.GetOpenKodoAPIKey())
+		}
+	})
+
+	t.Run("omitted fields keep previous values", func(t *testing.T) {
+		cfg := newCfg(t, `
+openkodo_api_key: "ok-scalar"
+openkodo_api_keys:
+  - {api_key: "ok-key1", label: "主号"}
+openkodo_api_base: "https://custom.ok.example/"
+`)
+		if err := cfg.UpdateFromYAML([]byte("session_token: tok\n")); err != nil {
+			t.Fatalf("UpdateFromYAML error: %v", err)
+		}
+		creds := cfg.GetOpenKodoCreds()
+		if len(creds) != 1 || creds[0].APIKey != "ok-key1" || creds[0].Label != "主号" {
+			t.Errorf("GetOpenKodoCreds after partial reconfigure = %+v, want kept list", creds)
+		}
+		if cfg.GetOpenKodoAPIKey() != "ok-scalar" {
+			t.Errorf("GetOpenKodoAPIKey = %q, want kept", cfg.GetOpenKodoAPIKey())
+		}
+		if cfg.GetOpenKodoAPIBase() != "https://custom.ok.example" {
+			t.Errorf("GetOpenKodoAPIBase = %q, want kept", cfg.GetOpenKodoAPIBase())
+		}
+		// An explicitly empty list is not a non-empty replacement.
+		if err := cfg.UpdateFromYAML([]byte("openkodo_api_keys: []\n")); err != nil {
+			t.Fatalf("UpdateFromYAML error: %v", err)
+		}
+		if got := cfg.GetOpenKodoCreds(); len(got) != 1 || got[0].APIKey != "ok-key1" {
+			t.Errorf("GetOpenKodoCreds after empty list = %+v, want previous list kept", got)
+		}
+	})
+
+	t.Run("getter returns copies", func(t *testing.T) {
+		cfg := newCfg(t, `
+openkodo_api_keys:
+  - {api_key: "ok-key1", label: "主号"}
+`)
+		got := cfg.GetOpenKodoCreds()
+		got[0].APIKey = "mutated"
+		got[0].Label = "mutated"
+		again := cfg.GetOpenKodoCreds()
+		if again[0].APIKey != "ok-key1" || again[0].Label != "主号" {
+			t.Errorf("GetOpenKodoCreds not a copy: got %+v", again)
+		}
+	})
+
+	t.Run("defaults", func(t *testing.T) {
+		empty := NewPlugin()
+		if got := empty.config.GetOpenKodoAPIBase(); got != DefaultOpenKodoAPIBase {
+			t.Errorf("default OpenKodoAPIBase = %q, want %q", got, DefaultOpenKodoAPIBase)
+		}
+		if got := empty.config.GetOpenKodoAPIKey(); got != "" {
+			t.Errorf("default OpenKodoAPIKey = %q, want empty", got)
+		}
+		if got := empty.config.GetOpenKodoCreds(); len(got) != 0 {
+			t.Errorf("default GetOpenKodoCreds = %+v, want empty", got)
 		}
 	})
 }

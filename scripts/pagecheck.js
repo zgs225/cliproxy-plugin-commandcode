@@ -44,6 +44,7 @@ const removedUi = [
   "all-provider-card",
   "allBadgeCommandcode",
   "allBadgeOpencode",
+  "allBadgeOpenkodo",
   "valTotalCredits",
   "worstName",
 ];

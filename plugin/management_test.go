@@ -16,7 +16,7 @@ import (
 )
 
 // ---------------------------------------------------------------------------
-// Test fixtures: one fake upstream that answers all three providers.
+// Test fixtures: one fake upstream that answers all four providers.
 // ---------------------------------------------------------------------------
 
 // fakeCall records one request that reached the fake upstream.
@@ -47,6 +47,7 @@ type fakeProviders struct {
 	creditsBody  string
 	summaryBody  string
 	openCodeBody string
+	openKodoBody string
 	deepSeekBody string
 }
 
@@ -71,6 +72,16 @@ func newFakeProviders(t *testing.T) *fakeProviders {
 			now.Add(2*time.Hour).Format(time.RFC3339),
 			now.Add(48*time.Hour).Format(time.RFC3339),
 			now.Add(240*time.Hour).Format(time.RFC3339)),
+		openKodoBody: fmt.Sprintf(
+			`{"plan":"Pro","plan_code":"pro",`+
+				`"plan_used_pct":30,"window_5h_used_pct":10,"window_7d_used_pct":20,`+
+				`"resets_5h_at":%q,"resets_7d_at":%q,"period_end":%q,`+
+				`"requests_5h":10,"requests_7d":50,"requests_limit_5h":1000,`+
+				`"model_window":{"model":"kodo-pro","used":5,"limit":100},`+
+				`"model_windows":[{"model":"kodo-pro","used":5,"limit":100},{"model":"kodo-mini","used":2,"limit":200}]}`,
+			now.Add(2*time.Hour).Format(time.RFC3339),
+			now.Add(48*time.Hour).Format(time.RFC3339),
+			now.Add(240*time.Hour).Format(time.RFC3339)),
 		deepSeekBody: `{"is_available":true,"balance_infos":[{"currency":"CNY","total_balance":"53.57","granted_balance":"10.00","topped_up_balance":"43.57"}]}`,
 	}
 	f.server = httptest.NewServer(http.HandlerFunc(f.serve))
@@ -87,6 +98,8 @@ func (f *fakeProviders) serve(w http.ResponseWriter, r *http.Request) {
 		provider = ProviderCommandCode
 	case "/usage":
 		provider = ProviderOpenCode
+	case "/api/plugin/usage":
+		provider = ProviderOpenKodo
 	case "/user/balance":
 		provider = ProviderDeepSeek
 	default:
@@ -122,6 +135,8 @@ func (f *fakeProviders) serve(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte(f.summaryBody))
 	case "/usage":
 		_, _ = w.Write([]byte(f.openCodeBody))
+	case "/api/plugin/usage":
+		_, _ = w.Write([]byte(f.openKodoBody))
 	default:
 		_, _ = w.Write([]byte(f.deepSeekBody))
 	}
@@ -153,13 +168,14 @@ func mccRestoreGlobals(t *testing.T) {
 	SetHostCaller(nil)
 }
 
-// mccTestConfig builds a config pointing all three providers at the fake
+// mccTestConfig builds a config pointing all four providers at the fake
 // upstream with an isolated state dir.
 func mccTestConfig(t *testing.T, upstreamURL string) *PluginConfig {
 	t.Helper()
 	return &PluginConfig{
 		APIBase:          upstreamURL,
 		OpenCodeAPIBase:  upstreamURL,
+		OpenKodoAPIBase:  upstreamURL,
 		DeepSeekAPIBase:  upstreamURL,
 		StateDir:         t.TempDir(),
 		PointGranularity: time.Minute,
@@ -267,6 +283,8 @@ func TestRegisterManagement_Routes(t *testing.T) {
 		{Method: http.MethodPost, Path: "/plugins/commandcode/usage"},
 		{Method: http.MethodGet, Path: "/plugins/commandcode/opencode/usage"},
 		{Method: http.MethodPost, Path: "/plugins/commandcode/opencode/usage"},
+		{Method: http.MethodGet, Path: "/plugins/commandcode/openkodo/usage"},
+		{Method: http.MethodPost, Path: "/plugins/commandcode/openkodo/usage"},
 		{Method: http.MethodGet, Path: "/plugins/commandcode/deepseek/usage"},
 		{Method: http.MethodPost, Path: "/plugins/commandcode/deepseek/usage"},
 		{Method: http.MethodGet, Path: "/plugins/commandcode/all"},
@@ -295,7 +313,7 @@ func TestRegisterManagement_Routes(t *testing.T) {
 	if resource.Path != "/quota" || resource.Menu != "用量配额" {
 		t.Errorf("resource = %+v", resource)
 	}
-	if resource.Description != "Command Code + OpenCode Go + DeepSeek 官方 用量与限额卡片" {
+	if resource.Description != "Command Code + OpenCode Go + OpenKodo + DeepSeek 官方 用量与限额卡片" {
 		t.Errorf("resource.Description = %q", resource.Description)
 	}
 }
@@ -322,7 +340,7 @@ func TestHandleManagement_QuotaResource(t *testing.T) {
 		page := string(resp.Body)
 		mustContain := []string{
 			"用量配额",
-			"v0.6.2",
+			"v0.7.0",
 			"ccAccounts",
 			"ocAccounts",
 			"dsAccounts",
@@ -355,6 +373,7 @@ func TestHandleManagement_Routing(t *testing.T) {
 	cfg := mccTestConfig(t, upstream.server.URL)
 	cfg.CommandCodeCreds = []Credential{{APIKey: "cc-good-000000001"}}
 	cfg.OpenCodeCreds = []Credential{{APIKey: "oc-good-000000001"}}
+	cfg.OpenKodoCreds = []Credential{{APIKey: "openkodo-good-000000001"}}
 	cfg.DeepSeekCreds = []Credential{{APIKey: "ds-good-000000001"}}
 
 	t.Run("provider sub-paths are not swallowed by the commandcode handler", func(t *testing.T) {
@@ -363,6 +382,7 @@ func TestHandleManagement_Routing(t *testing.T) {
 			label string
 		}{
 			{pathOpenCodeUsage, ProviderLabelOpenCode},
+			{pathOpenKodoUsage, ProviderLabelOpenKodo},
 			{pathDeepSeekUsage, ProviderLabelDeepSeek},
 			{pathCommandCodeUsage, ProviderLabelCommandCode},
 		}
@@ -379,7 +399,7 @@ func TestHandleManagement_Routing(t *testing.T) {
 	})
 
 	t.Run("host prefixed paths still route", func(t *testing.T) {
-		for _, path := range []string{pathOpenCodeUsage, pathDeepSeekUsage} {
+		for _, path := range []string{pathOpenCodeUsage, pathOpenKodoUsage, pathDeepSeekUsage} {
 			status, body := mccCall(t, http.MethodGet, "/v0/management"+path, nil, nil, cfg)
 			if status != http.StatusOK {
 				t.Fatalf("prefixed %s: status = %d (body=%s)", path, status, body)
@@ -399,6 +419,7 @@ func TestHandleManagement_Routing(t *testing.T) {
 			{http.MethodPut, pathAllProviders},
 			{http.MethodDelete, pathCommandCodeUsage},
 			{http.MethodPatch, pathOpenCodeUsage},
+			{http.MethodPut, pathOpenKodoUsage},
 			{http.MethodPut, pathDeepSeekUsage},
 		} {
 			status, _ := mccCall(t, tc.method, tc.path, nil, nil, cfg)
@@ -407,6 +428,49 @@ func TestHandleManagement_Routing(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestHandleManagement_OpenKodoPostOverridePrecedenceAndNoPersistence(t *testing.T) {
+	mccRestoreGlobals(t)
+	upstream := newFakeProviders(t)
+	SetDefaultHTTPClient(upstream.server.Client())
+
+	cfg := mccTestConfig(t, upstream.server.URL)
+	cfg.OpenKodoCreds = []Credential{{APIKey: "openkodo-good-config-0001"}}
+
+	body, err := json.Marshal(map[string]any{
+		"openkodo_api_keys": []string{"openkodo-bad-post-0001"},
+		"openkodo_api_key":  "openkodo-good-scalar-0001",
+	})
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	status, respBody := mccCall(t, http.MethodPost, pathOpenKodoUsage, body, nil, cfg)
+	if status != http.StatusBadGateway {
+		t.Fatalf("status = %d, want 502 (list override with a bad key should win; body=%s)", status, respBody)
+	}
+	got := mccProviderAccounts(t, respBody)
+	if len(got.Accounts) != 1 || got.Accounts[0].KeyID != MaskAPIKey("openkodo-bad-post-0001") {
+		t.Errorf("accounts = %+v, want the list override key", got.Accounts)
+	}
+
+	calls := upstream.callsFor(ProviderOpenKodo)
+	if len(calls) == 0 || calls[len(calls)-1].auth != "Bearer openkodo-bad-post-0001" {
+		t.Errorf("openkodo upstream calls = %+v, want the list override key", calls)
+	}
+	if len(cfg.OpenKodoCreds) != 1 || cfg.OpenKodoCreds[0].APIKey != "openkodo-good-config-0001" {
+		t.Errorf("POST override persisted into config: %+v", cfg.OpenKodoCreds)
+	}
+
+	// A subsequent GET uses the config credential again, not the override.
+	status, respBody = mccCall(t, http.MethodGet, pathOpenKodoUsage, nil, nil, cfg)
+	if status != http.StatusOK {
+		t.Fatalf("GET after override: status = %d, want 200 (body=%s)", status, respBody)
+	}
+	got = mccProviderAccounts(t, respBody)
+	if len(got.Accounts) != 1 || got.Accounts[0].KeyID != MaskAPIKey("openkodo-good-config-0001") {
+		t.Errorf("GET after override accounts = %+v, want the config key", got.Accounts)
+	}
 }
 
 // ---------------------------------------------------------------------------
@@ -467,6 +531,36 @@ func providerMatrixCases() []providerMatrixCase {
 		}
 	}
 
+	checkOpenKodo := func(t *testing.T, acc Account) {
+		t.Helper()
+		if acc.Plan == nil || acc.Plan.Name != "Pro" || acc.Plan.Code != "pro" {
+			t.Errorf("plan = %+v, want Pro/pro", acc.Plan)
+		}
+		if acc.Windows == nil || acc.Windows.Rolling5h == nil || acc.Windows.Weekly == nil || acc.Windows.Monthly == nil {
+			t.Fatalf("windows = %+v, want all three", acc.Windows)
+		}
+		if acc.Windows.Rolling5h.Percent != 10 || acc.Windows.Weekly.Percent != 20 || acc.Windows.Monthly.Percent != 30 {
+			t.Errorf("percents = %v/%v/%v, want 10/20/30",
+				acc.Windows.Rolling5h.Percent, acc.Windows.Weekly.Percent, acc.Windows.Monthly.Percent)
+		}
+		if acc.OpenKodo == nil {
+			t.Fatal("openkodo details missing")
+		}
+		if acc.OpenKodo.Requests5h != 10 || acc.OpenKodo.Requests7d != 50 || acc.OpenKodo.RequestsLimit5h != 1000 {
+			t.Errorf("openkodo requests = %+v", acc.OpenKodo)
+		}
+		if acc.OpenKodo.ModelWindow == nil || acc.OpenKodo.ModelWindow.Model != "kodo-pro" ||
+			acc.OpenKodo.ModelWindow.Used != 5 || acc.OpenKodo.ModelWindow.Limit != 100 {
+			t.Errorf("openkodo model_window = %+v", acc.OpenKodo.ModelWindow)
+		}
+		if len(acc.OpenKodo.ModelWindows) != 2 {
+			t.Errorf("openkodo model_windows = %+v, want 2", acc.OpenKodo.ModelWindows)
+		}
+		if acc.Credits != nil || acc.Balance != nil || acc.Spend != nil {
+			t.Errorf("openkodo account must not carry other provider data: %+v", acc)
+		}
+	}
+
 	checkDeepSeek := func(t *testing.T, acc Account) {
 		t.Helper()
 		if acc.Balance == nil {
@@ -524,6 +618,17 @@ func providerMatrixCases() []providerMatrixCase {
 			},
 			noCreds: "no opencode",
 			check:   checkOpenCode,
+		},
+		{
+			name:       "openkodo",
+			provider:   ProviderOpenKodo,
+			path:       pathOpenKodoUsage,
+			credsField: "openkodo_api_keys",
+			assign: func(cfg *PluginConfig, creds []Credential) {
+				cfg.OpenKodoCreds = creds
+			},
+			noCreds: "no openkodo",
+			check:   checkOpenKodo,
 		},
 		{
 			name:       "deepseek",
@@ -841,7 +946,7 @@ func TestHandleManagement_DeepSeekStateAndRedaction(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// /all (three providers).
+// /all (four providers).
 // ---------------------------------------------------------------------------
 
 // allTestConfig wires one credential per provider against the fake upstream.
@@ -850,6 +955,7 @@ func allTestConfig(t *testing.T, upstreamURL string) *PluginConfig {
 	cfg := mccTestConfig(t, upstreamURL)
 	cfg.CommandCodeCreds = []Credential{{APIKey: "cc-good-00000000001", Label: "主号"}, {APIKey: "cc-good-00000000002"}}
 	cfg.OpenCodeCreds = []Credential{{APIKey: "oc-good-00000000001"}}
+	cfg.OpenKodoCreds = []Credential{{APIKey: "openkodo-good-00000000001"}}
 	cfg.DeepSeekCreds = []Credential{{APIKey: "ds-good-00000000001", Label: "官方主号"}}
 	return cfg
 }
@@ -859,7 +965,7 @@ func TestHandleManagement_AllProviders(t *testing.T) {
 	upstream := newFakeProviders(t)
 	SetDefaultHTTPClient(upstream.server.Client())
 
-	t.Run("all three providers are present with their accounts", func(t *testing.T) {
+	t.Run("all four providers are present with their accounts", func(t *testing.T) {
 		cfg := allTestConfig(t, upstream.server.URL)
 
 		status, body := mccCall(t, http.MethodGet, pathAllProviders, nil, nil, cfg)
@@ -876,6 +982,7 @@ func TestHandleManagement_AllProviders(t *testing.T) {
 		wantCounts := map[string]int{
 			ProviderCommandCode: 2,
 			ProviderOpenCode:    1,
+			ProviderOpenKodo:    1,
 			ProviderDeepSeek:    1,
 		}
 		if len(got.Providers) != len(wantCounts) {
@@ -929,6 +1036,9 @@ func TestHandleManagement_AllProviders(t *testing.T) {
 		if !got.Providers[ProviderOpenCode].OK || len(got.Providers[ProviderOpenCode].Accounts) != 1 {
 			t.Errorf("opencode was damaged: %+v", got.Providers[ProviderOpenCode])
 		}
+		if !got.Providers[ProviderOpenKodo].OK || len(got.Providers[ProviderOpenKodo].Accounts) != 1 {
+			t.Errorf("openkodo was damaged: %+v", got.Providers[ProviderOpenKodo])
+		}
 		if !got.Providers[ProviderDeepSeek].OK || len(got.Providers[ProviderDeepSeek].Accounts) != 1 {
 			t.Errorf("deepseek was damaged: %+v", got.Providers[ProviderDeepSeek])
 		}
@@ -945,8 +1055,8 @@ func TestHandleManagement_AllProviders(t *testing.T) {
 		if got.OK {
 			t.Error("ok = true, want false")
 		}
-		if len(got.Providers) != 3 {
-			t.Errorf("providers = %d, want 3", len(got.Providers))
+		if len(got.Providers) != 4 {
+			t.Errorf("providers = %d, want 4", len(got.Providers))
 		}
 		for provider, entry := range got.Providers {
 			if len(entry.Accounts) != 0 {
@@ -956,6 +1066,7 @@ func TestHandleManagement_AllProviders(t *testing.T) {
 		wantPrefix := map[string]string{
 			ProviderCommandCode: "no commandcode",
 			ProviderOpenCode:    "no opencode",
+			ProviderOpenKodo:    "no openkodo",
 			ProviderDeepSeek:    "no deepseek",
 		}
 		if len(got.Errors) != len(wantPrefix) {
@@ -977,6 +1088,7 @@ func TestHandleManagement_AllProviders(t *testing.T) {
 		cfg := mccTestConfig(t, upstream.server.URL)
 		cfg.CommandCodeCreds = []Credential{{APIKey: "cc-bad-00000000001"}}
 		cfg.OpenCodeCreds = []Credential{{APIKey: "oc-bad-00000000001"}}
+		cfg.OpenKodoCreds = []Credential{{APIKey: "openkodo-bad-00000000001"}}
 		cfg.DeepSeekCreds = []Credential{{APIKey: "ds-bad-00000000001"}}
 
 		status, body := mccCall(t, http.MethodGet, pathAllProviders, nil, nil, cfg)
@@ -987,7 +1099,7 @@ func TestHandleManagement_AllProviders(t *testing.T) {
 		if got.OK {
 			t.Error("ok = true, want false")
 		}
-		want := []string{ProviderCommandCode, ProviderOpenCode, ProviderDeepSeek}
+		want := []string{ProviderCommandCode, ProviderOpenCode, ProviderOpenKodo, ProviderDeepSeek}
 		if len(got.Errors) != len(want) {
 			t.Fatalf("errors = %+v, want exactly %d entries", got.Errors, len(want))
 		}
@@ -1000,7 +1112,7 @@ func TestHandleManagement_AllProviders(t *testing.T) {
 			}
 		}
 		for key := range got.Errors {
-			if key != ProviderCommandCode && key != ProviderOpenCode && key != ProviderDeepSeek {
+			if key != ProviderCommandCode && key != ProviderOpenCode && key != ProviderOpenKodo && key != ProviderDeepSeek {
 				t.Errorf("unexpected errors key %q", key)
 			}
 		}
@@ -1011,6 +1123,7 @@ func TestHandleManagement_AllProviders(t *testing.T) {
 		body, err := json.Marshal(map[string]any{
 			"commandcode_api_keys": []string{"cc-good-00000000001"},
 			"opencode_api_keys":    []string{"oc-good-00000000001"},
+			"openkodo_api_keys":    []string{"openkodo-good-00000000001"},
 			"deepseek_api_keys":    []string{"ds-good-00000000001"},
 		})
 		if err != nil {
@@ -1022,7 +1135,7 @@ func TestHandleManagement_AllProviders(t *testing.T) {
 			t.Fatalf("status = %d, want 200 (body=%s)", status, respBody)
 		}
 		got := mccAllProviders(t, respBody)
-		for _, provider := range []string{ProviderCommandCode, ProviderOpenCode, ProviderDeepSeek} {
+		for _, provider := range []string{ProviderCommandCode, ProviderOpenCode, ProviderOpenKodo, ProviderDeepSeek} {
 			if !got.Providers[provider].OK || len(got.Providers[provider].Accounts) != 1 {
 				t.Errorf("%s = %+v", provider, got.Providers[provider])
 			}
@@ -1066,6 +1179,7 @@ func TestManagementResponseContract_AllProviders(t *testing.T) {
 		cfg.CommandCodeCreds[0].APIKey,
 		cfg.CommandCodeCreds[1].APIKey,
 		cfg.OpenCodeCreds[0].APIKey,
+		cfg.OpenKodoCreds[0].APIKey,
 		cfg.DeepSeekCreds[0].APIKey,
 	}
 	sessionToken := "cc-cookie-good-contract-token"
@@ -1120,7 +1234,7 @@ func TestManagementResponseContract_AllProviders(t *testing.T) {
 	})
 
 	t.Run("every account carries the required card fields", func(t *testing.T) {
-		accounts := mccDecodeAccounts(t, body, ProviderCommandCode, ProviderOpenCode, ProviderDeepSeek)
+		accounts := mccDecodeAccounts(t, body, ProviderCommandCode, ProviderOpenCode, ProviderOpenKodo, ProviderDeepSeek)
 		total := 0
 		for provider, list := range accounts {
 			if len(list) == 0 {
@@ -1146,8 +1260,8 @@ func TestManagementResponseContract_AllProviders(t *testing.T) {
 				}
 			}
 		}
-		if total != 4 {
-			t.Errorf("scanned %d accounts, want 4", total)
+		if total != 5 {
+			t.Errorf("scanned %d accounts, want 5", total)
 		}
 	})
 }
@@ -1160,6 +1274,7 @@ func TestIsLocalCredentialError(t *testing.T) {
 		{"session_token is required. Configure ...", true},
 		{"no commandcode api keys configured. ...", true},
 		{"no opencode api keys configured. ...", true},
+		{"no openkodo api keys configured. ...", true},
 		{"no deepseek api keys configured. ...", true},
 		{"all 2 opencode account queries failed: opencode upstream returned 401", false},
 		{"commandcode upstream returned 401: check commandcode_api_key", false},
